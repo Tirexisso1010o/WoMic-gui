@@ -129,5 +129,39 @@ class ArgumentTests(unittest.TestCase):
         self.assertIn("wolicheng.com", text)
 
 
+class MissingTkinterTests(unittest.TestCase):
+    """Debian/Ubuntu ship tkinter separately: no traceback, just a fix."""
+
+    def test_gui_mode_explains_the_missing_package(self):
+        import womic_gui
+
+        saved_tk = sys.modules.get("tkinter")
+        saved_app = sys.modules.pop("womic_gui.app", None)
+        saved_attr = getattr(womic_gui, "app", None)
+        # `from . import app` falls back to the package attribute, so clear both
+        # the cache and the attribute to force a real re-import.
+        if saved_attr is not None:
+            delattr(womic_gui, "app")
+        sys.modules["tkinter"] = None  # makes `import tkinter` raise ImportError
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main([])
+        finally:
+            if saved_tk is not None:
+                sys.modules["tkinter"] = saved_tk
+            else:
+                sys.modules.pop("tkinter", None)
+            if saved_app is not None:
+                sys.modules["womic_gui.app"] = saved_app
+            if saved_attr is not None:
+                womic_gui.app = saved_attr
+        self.assertEqual(code, cli.EXIT_USAGE)
+        message = err.getvalue()
+        self.assertIn("python3-tk", message)
+        self.assertIn("python3-tkinter", message)
+        self.assertNotIn("Traceback", message)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

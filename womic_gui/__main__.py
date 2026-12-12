@@ -15,7 +15,6 @@ import json
 import signal
 import sys
 import time
-from pathlib import Path
 
 from . import APP_NAME, __version__, audio, client, config, discovery, validation
 
@@ -23,6 +22,18 @@ EXIT_OK = 0
 EXIT_PROBLEM = 1
 EXIT_USAGE = 2
 EXIT_CLIENT_FAILED = 3
+
+#: Shown when this Python has no tkinter - a separate package on every distro.
+TKINTER_HELP = """\
+WoMic-gui needs Tk for its window, and this Python has no tkinter.
+
+  Debian/Ubuntu : sudo apt install python3-tk
+  Fedora        : sudo dnf install python3-tkinter
+  Arch          : sudo pacman -S tk
+
+The headless report works without it:
+  python3 -m womic_gui --check
+"""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -201,7 +212,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.extract_and_run:
         settings.extract_and_run = True
 
-    from . import app  # imported late so --check works without tkinter
+    # Imported late so --check/--devices/--connect still work without tkinter.
+    try:
+        from . import app
+    except ImportError as exc:
+        if "tkinter" not in str(exc):
+            raise
+        print(TKINTER_HELP, file=sys.stderr)
+        return EXIT_USAGE
 
     return app.run(settings)
 

@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "womic-gui"
+version = "1.0.0"
+description = "Desktop GUI for the WO Mic Linux client: connect your phone as a microphone"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Tirexisso1010o" }]
+keywords = ["womic", "microphone", "alsa", "snd-aloop", "gui", "tkinter", "linux"]
+classifiers = [
+  "Environment :: X11 Applications",
+  "Intended Audience :: End Users/Desktop",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio :: Capture/Recording",
+]
+# No third-party dependencies: tkinter comes from the distribution.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Tirexisso1010o/WoMic-gui"
+Issues = "https://github.com/Tirexisso1010o/WoMic-gui/issues"
+Source = "https://github.com/Tirexisso1010o/WoMic-gui"
+
+[project.scripts]
+womic-gui = "womic_gui.__main__:main"
+
+[tool.setuptools]
+packages = ["womic_gui"]

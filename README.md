@@ -42,7 +42,10 @@ front-end.
 ## Requirements
 
 * Linux **x86_64** (the official client is x86_64-only)
-* Python **3.10+** with `tkinter` (Debian/Ubuntu: `python3-tk`, Fedora: `python3-tkinter`)
+* Python **3.10+** with `tkinter` — install your distro's package (`python3-tk` on
+  Debian/Ubuntu, `python3-tkinter` on Fedora) and use the distro interpreter. Tk 8.6
+  and 9.x both work; a pyenv/uv-built Python that bundles its own Tk can crash with
+  libxcb assertions (see *Troubleshooting*).
 * The official client: `micclient-x86_64.AppImage` — download it from
   <https://wolicheng.com/womic/wo_mic_linux.html> or with the button in the app
 * `snd-aloop` kernel module (usually in `linux-modules-extra` / `kmod`), and
@@ -63,6 +66,13 @@ Or run it straight from the checkout, no installation at all:
 
 ```console
 $ ./bin/womic-gui
+```
+
+Or let Python manage it (needs `pipx` or `pip`; still requires the distro `tkinter`):
+
+```console
+$ pipx install git+https://github.com/Tirexisso1010o/WoMic-gui.git
+$ womic-gui
 ```
 
 <details>
@@ -150,6 +160,8 @@ Options
 | Symptom | Cause | Fix |
 |---|---|---|
 | `Cannot open a window` | No graphical session (SSH, container) | Use `--check`, or run it inside your desktop session |
+| `WoMic-gui needs Tk for its window` | `tkinter` is not installed | `sudo apt install python3-tk` (or your distro's equivalent) — the CLI still works |
+| Window aborts with `xcb` / `unknown sequence number` | A Python that bundles its own Tk (pyenv, some standalone builds) on a host with a different libX11/libxcb | Use the distro interpreter with the distro `python3-tk`, or rebuild Python against the system Tcl/Tk |
 | Client exits instantly, code 2 | `snd-aloop` not loaded | **Load snd-aloop**, then Connect again |
 | Client exits instantly with `libfuse.so.2` error | AppImage cannot self-mount | Tick **Extract & run**, or install `libfuse2` |
 | Client connects, but apps record silence | Wrong loopback device, or muted card | **Record test** to find the device that carries audio; `amixer -c Loopback sset all unmute` |
@@ -195,6 +207,18 @@ $ xvfb-run -s "-screen 0 1280x800x24" python3 scripts/gui_smoke.py \
 
 It redirects `XDG_CONFIG_HOME` to a temporary directory and stubs the modal dialogs, so
 your settings are never touched and it can never block.
+
+### What has actually been run
+
+| Python / Tk | Unit tests | CLI (`--check`, `--connect`) | Window (real client + real `arecord`) |
+|---|---|---|---|
+| 3.14 / Tk 9.0 | 118 pass | yes | **yes** — full smoke test, 19 checks |
+| 3.13 / no tkinter | 118 pass (9 skipped) | yes | n/a — CLI reports the missing package |
+| 3.10 / Tk 8.6 | 118 pass | yes | **not verifiable in the CI sandbox**: that standalone interpreter bundles its own Tk 8.6, which aborts in libxcb when the *first widget* is created (`tk.Label` alone reproduces it; identical code on Tk 9.0 is fine). A distro `python3-tk` links the system Tk and does not have that problem |
+
+That last row is why the troubleshooting table warns about pyenv-style interpreters, and
+why the CI workflow runs 3.10 in a real `xvfb-run` job where the distro `python3-tk` is
+installed.
 
 ### Continuous integration
 
