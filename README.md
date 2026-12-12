@@ -166,7 +166,7 @@ rather than hardcoding one.
 ## Testing
 
 ```console
-$ python3 -m unittest discover -s tests -t .     # 114 unit tests, ~1.5 s
+$ python3 -m unittest discover -s tests -t .     # 116 unit tests, ~1.5 s
 ```
 
 The suite covers what breaks silently: address/MAC/port parsing, atomic settings
@@ -174,7 +174,7 @@ writes, `/proc/asound` parsing, AppImage detection and download verification (ag
 local HTTP server), ALSA command lines, RMS/dBFS maths on synthetic PCM, process
 lifecycle (real start/stop round trips against stub clients), client-output diagnosis,
 `/proc` scanning — including the case where the GUI's own shell happens to mention the
-client — and the CLI modes.
+client — a real TCP probe against a listening socket, and the CLI modes.
 
 The window itself is exercised by a headless smoke test with three phases:
 
@@ -195,6 +195,19 @@ $ xvfb-run -s "-screen 0 1280x800x24" python3 scripts/gui_smoke.py \
 
 It redirects `XDG_CONFIG_HOME` to a temporary directory and stubs the modal dialogs, so
 your settings are never touched and it can never block.
+
+### Continuous integration
+
+`contrib/github-workflow-tests.yml` runs the unit tests and the GUI smoke test on
+Python 3.10/3.12/3.13 under `xvfb-run`. It ships as a template rather than in place
+because pushing `.github/workflows/` needs a token with the `workflow` scope:
+
+```console
+$ mkdir -p .github/workflows
+$ cp contrib/github-workflow-tests.yml .github/workflows/tests.yml
+$ gh auth refresh -s workflow        # one-time, then:
+$ git add .github && git commit -m "ci: tests" && git push
+```
 
 ## Layout
 
