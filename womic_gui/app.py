@@ -275,8 +275,6 @@ class WoMicGui:
             side="right"
         )
 
-        self._build_audio(frame)
-
     def _build_audio(self, parent: tk.Widget) -> None:
         frame = ttk.LabelFrame(parent, text="3. Virtual microphone test", padding=10)
         frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
@@ -462,7 +460,9 @@ class WoMicGui:
         for widget in self._check_rows:
             widget.destroy()
         self._check_rows.clear()
-        icons = {discovery.LEVEL_OK: "\u2713", discovery.LEVEL_WARN: "!", discovery.LEVEL_FAIL: "\u2717"}
+        # Plain words, not unicode marks: font coverage for ✓/✗ varies wildly and
+        # a missing glyph renders as a giant tofu box.
+        marks = {discovery.LEVEL_OK: "ok", discovery.LEVEL_WARN: "warn", discovery.LEVEL_FAIL: "fail"}
         colours = {
             discovery.LEVEL_OK: "#276749",
             discovery.LEVEL_WARN: "#b7791f",
@@ -472,8 +472,8 @@ class WoMicGui:
             row = ttk.Frame(self.checks_frame)
             row.pack(fill="x", anchor="w", pady=1)
             ttk.Label(
-                row, text=f"{icons[check.level]}", width=2,
-                foreground=colours[check.level], font=("TkDefaultFont", 10, "bold"),
+                row, text=marks[check.level], width=5, anchor="w",
+                foreground=colours[check.level], font=("TkDefaultFont", 9, "bold"),
             ).pack(side="left", anchor="n")
             text = ttk.Frame(row)
             text.pack(side="left", fill="x", expand=True)
@@ -486,7 +486,7 @@ class WoMicGui:
             self._check_rows.append(row)
             if check.hint and check.level != discovery.LEVEL_OK:
                 hint = ttk.Label(
-                    self.checks_frame, text=f"      {check.hint}", foreground="#718096",
+                    self.checks_frame, text=f"       {check.hint}", foreground="#718096",
                     wraplength=390, justify="left",
                 )
                 hint.pack(fill="x", anchor="w")
@@ -678,7 +678,13 @@ class WoMicGui:
         if not (self.instance and self.instance.is_running):
             return
         minutes, seconds = divmod(int(self.instance.uptime), 60)
-        self.set_status(f"Connected {minutes:02d}:{seconds:02d}", STATUS_CONNECTED)
+        stamp = f"{minutes:02d}:{seconds:02d}"
+        if discovery.loopback_loaded():
+            self.set_status(f"Connected {stamp}", STATUS_CONNECTED)
+        else:
+            # Connected but nothing can capture the audio yet - say so here
+            # instead of showing a green light that means nothing.
+            self.set_status(f"Connected {stamp} - no snd-aloop", STATUS_CONNECTING)
         self.root.after(self.TICK_MS, self._tick)
 
     def disconnect(self) -> None:
