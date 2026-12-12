@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import http.server
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -46,6 +47,30 @@ class AlsaParsingTests(unittest.TestCase):
             discovery.parse_alsa_modules(MODULES),
             [("0", "snd_hda_intel"), ("1", "snd_aloop")],
         )
+
+
+class ProbeTests(unittest.TestCase):
+    """probe_tcp is how 'Check phone' tells network problems from audio ones."""
+
+    def test_open_port_is_reachable(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        self.addCleanup(server.close)
+        ok, message = discovery.probe_tcp("127.0.0.1", port, timeout=3)
+        self.assertTrue(ok, message)
+        self.assertIn(str(port), message)
+
+    def test_closed_port_is_reported_with_the_host_and_port(self):
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()  # nothing listens there any more
+        ok, message = discovery.probe_tcp("127.0.0.1", port, timeout=1)
+        self.assertFalse(ok)
+        self.assertIn(str(port), message)
+        self.assertIn("not reachable", message)
 
 
 class LoopbackDetectionTests(unittest.TestCase):
