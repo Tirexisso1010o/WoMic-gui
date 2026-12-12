@@ -301,6 +301,50 @@ def run_quiet(command: list[str], timeout: float = 10.0) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "").strip()
 
 
+_VERSION_RE = re.compile(r"^v?(\d+\.\d+(?:\.\d+)?)$")
+
+
+def client_version(
+    binary: str | os.PathLike,
+    *,
+    timeout: float = 15.0,
+    extract_and_run: bool = False,
+) -> str | None:
+    """Ask the client for its version (``micclient -v``), or return None.
+
+    The real client prints ``WO Mic Client\\nv4.6\\n...`` even when it cannot
+    start (e.g. snd-aloop missing), which makes ``-v`` a cheap identification
+    probe.  AppImages on hosts without FUSE need APPIMAGE_EXTRACT_AND_RUN=1, so
+    that is retried automatically.
+    """
+    binary = Path(binary)
+    if not binary.is_file():
+        return None
+    attempts = (True,) if extract_and_run else (False, True)
+    for extract in attempts:
+        env = dict(os.environ)
+        if extract:
+            env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        try:
+            proc = subprocess.run(
+                [str(binary), "-v"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=timeout,
+                env=env,
+                cwd=str(binary.parent),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in (proc.stdout or "").splitlines():
+            match = _VERSION_RE.match(line.strip())
+            if match:
+                return f"v{match.group(1)}"
+    return None
+
+
 @dataclass
 class SystemReport:
     """The full pre-flight picture, assembled in dependency order."""
@@ -367,6 +411,18 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
                 LEVEL_OK if executable else LEVEL_FAIL,
             )
         )
+        if executable:
+            version = client_version(client)
+            report.add(
+                Check(
+                    "Client version",
+                    bool(version),
+                    version or "unknown ('-v' printed no version)",
+                    "" if version else
+                    "The binary may be truncated or too old; re-download the client.",
+                    LEVEL_OK if version else LEVEL_WARN,
+                )
+            )
 
     # 2. ALSA plumbing.
     if not alsa_available():
@@ -407,10 +463,13 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
                     "snd-aloop module",
                     False,
                     "not loaded" if module_here else "not loaded (and not installed)",
-                    f"Run: sudo modprobe {LOOPBACK_MODULE} (the GUI has a button for this)"
+                    f"The client refuses to start without it ('Please first load ALSA "
+                    f"snd-aloop.'). Click 'Load snd-aloop', or run: sudo modprobe "
+                    f"{LOOPBACK_MODULE}"
                     if module_here
                     else f"No {LOOPBACK_MODULE}.ko* for kernel {platform.release()}: "
-                    "install your distro's modules-extra package.",
+                    "install your distro's modules-extra package, then run: "
+                    f"sudo modprobe {LOOPBACK_MODULE}",
                     LEVEL_FAIL,
                 )
             )

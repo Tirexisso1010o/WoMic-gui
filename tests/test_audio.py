@@ -145,6 +145,18 @@ class LevelTests(unittest.TestCase):
         self.assertIn("good level", audio.describe_level(0.3))
         self.assertIn("clipping", audio.describe_level(0.99))
 
+    def test_spiky_garbage_is_not_reported_as_quiet_audio(self):
+        """Real arecord on an uninitialised device: peak ~1.0, RMS ~0.03."""
+        verdict = audio.describe_level(0.0336, peak=0.99)
+        self.assertIn("spiky", verdict)
+        self.assertNotIn("mic gain", verdict)
+
+    def test_peak_does_not_mislead_real_audio(self):
+        # A quiet but genuine recording has a low peak as well.
+        self.assertIn("quiet but present", audio.describe_level(0.03, peak=0.1))
+        self.assertIn("good level", audio.describe_level(0.3, peak=0.8))
+        self.assertIn("silence", audio.describe_level(0.0, peak=0.0))
+
     def test_level_bar_width_is_stable(self):
         for value in (0.0, 0.5, 1.0, 2.0):
             self.assertEqual(len(audio.level_bar(value, 10)), 12)

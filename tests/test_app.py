@@ -26,6 +26,33 @@ class RunWithoutDisplayTests(unittest.TestCase):
         self.assertIn("--check", message)
 
 
+class ClientExitHintTests(unittest.TestCase):
+    """explain_client_exit is pure, so the hint logic is testable without Tk."""
+
+    def test_snd_aloop_message_is_recognised(self):
+        hint = app_module.explain_client_exit(
+            2, "ALSA lib confmisc.c:165:(snd_config_get_card) Cannot get card index\n"
+               "Please first load ALSA snd-aloop."
+        )
+        self.assertIn("snd-aloop", hint)
+        self.assertIn("Load snd-aloop", hint)
+
+    def test_bare_exit_code_two_still_gets_a_hint(self):
+        hint = app_module.explain_client_exit(2, "")
+        self.assertIn("loopback", hint.lower())
+
+    def test_execution_failures_are_explained(self):
+        for code in (126, 127):
+            with self.subTest(code=code):
+                self.assertIn("execute", app_module.explain_client_exit(code, ""))
+
+    def test_clean_exit_needs_no_explanation(self):
+        self.assertEqual(app_module.explain_client_exit(0, "phone disconnected"), "")
+
+    def test_unknown_nonzero_code_needs_no_explanation(self):
+        self.assertEqual(app_module.explain_client_exit(9, "something odd"), "")
+
+
 class StatusPillTests(unittest.TestCase):
     def test_every_status_has_a_colour(self):
         for status in (

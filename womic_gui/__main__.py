@@ -59,6 +59,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="run the client in the foreground (TRANSPORT is Wifi or Bluetooth)",
     )
     modes.add_argument(
+        "--service-port", type=int, metavar="PORT",
+        help=f"with --connect: client -s option (default {client.DEFAULT_SERVICE_PORT})",
+    )
+    modes.add_argument(
+        "--media-port", type=int, metavar="PORT",
+        help=f"with --connect: client -m option (default {client.DEFAULT_MEDIA_PORT})",
+    )
+    modes.add_argument(
         "--extract-and-run", action="store_true",
         help="with --connect: set APPIMAGE_EXTRACT_AND_RUN=1 (no FUSE needed)",
     )
@@ -129,12 +137,24 @@ def cmd_connect(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE
 
+    version = discovery.client_version(binary)
+    if version:
+        print(f"client: {binary} ({version})", flush=True)
+
+    def on_output(line: str) -> None:
+        print(f"[client] {line}", flush=True)
+        diagnosis = client.diagnose(line)
+        if diagnosis is not None and diagnosis.hint:
+            print(f"[hint]   {diagnosis.hint}", flush=True)
+
     instance = client.WoMicClient(
         binary,
         transport,
         target,
-        on_output=lambda line: print(f"[client] {line}", flush=True),
+        on_output=on_output,
         extract_and_run=args.extract_and_run,
+        service_port=args.service_port,
+        media_port=args.media_port,
     )
     for note in instance.preflight():
         print(f"warning: {note}", file=sys.stderr)

@@ -25,7 +25,11 @@ SIGINT_GRACE = 5.0
 SIGTERM_GRACE = 3.0
 
 #: Substrings that identify our own process tree, never the WO Mic client.
-APP_MARKERS = ("womic_gui", "womic-gui", "womic_gui.app")
+APP_MARKERS = ("womic_gui", "womic-gui", "gui_smoke")
+
+#: Documented defaults of the official client (-s / -m).
+DEFAULT_SERVICE_PORT = 8125
+DEFAULT_MEDIA_PORT = 41925
 
 OutputCallback = Callable[[str], None]
 ExitCallback = Callable[[int | None], None]
@@ -35,15 +39,110 @@ class ClientError(RuntimeError):
     """A problem the user can act on (missing binary, bad target, busy port)."""
 
 
-def build_command(binary: str | os.PathLike, transport: str, target: str) -> list[str]:
+@dataclass(frozen=True)
+class Diagnosis:
+    """An explanation for a line the client printed."""
+
+    hint: str
+    level: str = "warn"  # "warn" | "error" | "muted"
+
+
+#: Lines the real client (v4.6) prints, and what the user should do about them.
+#: Verified against micclient-x86_64.AppImage, not guessed.
+_DIAGNOSES: tuple[tuple[str, Diagnosis], ...] = (
+    (
+        "please first load alsa snd-aloop",
+        Diagnosis(
+            "The client refuses to start without the loopback card. Click "
+            "'Load snd-aloop' (or run: sudo modprobe snd-aloop) and connect again.",
+            "error",
+        ),
+    ),
+    (
+        "cannot get card index for loopback",
+        Diagnosis("", "muted"),  # alsa-lib noise that precedes the real error
+    ),
+    (
+        "libfuse.so",
+        Diagnosis(
+            "The AppImage cannot self-mount: tick 'Extract & run' or install "
+            "libfuse2.",
+            "error",
+        ),
+    ),
+    (
+        "invalid transport type",
+        Diagnosis(
+            "The client rejected the transport - the command line is malformed. "
+            "This is a bug in WoMic-gui, please report it.",
+            "error",
+        ),
+    ),
+    (
+        "invalid option",
+        Diagnosis(
+            "The client rejected an option - the command line is malformed. "
+            "This is a bug in WoMic-gui, please report it.",
+            "error",
+        ),
+    ),
+    (
+        "connection refused",
+        Diagnosis(
+            "The phone refused the connection: start the Wi-Fi server in the WO Mic "
+            "app and check that both devices are on the same network.",
+            "warn",
+        ),
+    ),
+    (
+        "device or resource busy",
+        Diagnosis(
+            "The loopback device is busy: another client is probably still running.",
+            "warn",
+        ),
+    ),
+)
+
+
+def diagnose(line: str) -> Diagnosis | None:
+    """Map a client output line to an explanation, or None if it needs none."""
+    lowered = (line or "").lower()
+    for pattern, diagnosis in _DIAGNOSES:
+        if pattern in lowered:
+            return diagnosis
+    return None
+
+
+def build_command(
+    binary: str | os.PathLike,
+    transport: str,
+    target: str,
+    *,
+    service_port: int | None = None,
+    media_port: int | None = None,
+) -> list[str]:
     """Build the client command line, e.g. ``[client, '-t', 'Wifi', '192.168.1.7']``.
+
+    The real client accepts ``-s <service port>`` and ``-m <media port>`` before
+    the server address (verified with ``micclient -h``, v4.6); defaults are
+    omitted so the log stays readable.
 
     Raises :class:`~womic_gui.validation.ValidationError` for a bad target, so
     the GUI can refuse to start a doomed process.
     """
     label = validation.transport_label(transport)
     endpoint = validation.validate_endpoint(target, label)
-    return [str(binary), "-t", label, endpoint]
+    command = [str(binary), "-t", label]
+    if service_port is not None:
+        port = validation.validate_port(service_port, name="service port")
+        if port != DEFAULT_SERVICE_PORT:
+            command += ["-s", str(port)]
+    if media_port is not None:
+        port = validation.validate_port(media_port, name="media port")
+        if port != DEFAULT_MEDIA_PORT:
+            command += ["-m", str(port)]
+    command.append(endpoint)
+    return command
 
 
 @dataclass
@@ -75,6 +174,43 @@ def _iter_proc_cmdlines(proc_root: str | os.PathLike = "/proc"):
         yield int(entry.name), [part for part in raw.decode(errors="replace").split("\0") if part]
 
 
+def _looks_like_client(argv: Sequence[str], patterns: Sequence[str]) -> bool:
+    """True when one *argument* is the client binary, not just any mention of it.
+
+    Matching the whole command line is a trap: a shell or a test runner whose
+    arguments happen to contain the client path would match, and then we would
+    signal ourselves.  So match the basename of a single, space-free argument.
+    """
+    prefixes = tuple(pattern.lower() for pattern in patterns)
+    for arg in argv:
+        if not arg or " " in arg:
+            continue
+        base = arg.rsplit("/", 1)[-1].lower()
+        if base.startswith(prefixes):
+            return True
+    return False
+
+
+def _process_tree(pid: int, proc_root: Path, limit: int = 12) -> set[int]:
+    """*pid* plus its ancestors - never signal our own shell out from under us."""
+    seen: set[int] = set()
+    current = pid
+    for _ in range(limit):
+        if current <= 0 or current in seen:
+            break
+        seen.add(current)
+        try:
+            stat = (proc_root / str(current) / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            break
+        # Fields after "(comm)": state ppid ... ; comm may contain spaces/parens.
+        try:
+            current = int(stat.rsplit(")", 1)[-1].split()[1])
+        except (IndexError, ValueError):
+            break
+    return seen
+
+
 def find_running_clients(
     proc_root: str | os.PathLike = "/proc",
     patterns: Sequence[str] = ("micclient",),
@@ -84,18 +220,20 @@ def find_running_clients(
 
     Starting a second client while one is connected makes both unusable, so the
     GUI checks first - the same guard the community shell script implements with
-    ``ps aux | grep '[m]icclient'``.
+    ``ps aux | grep '[m]icclient'``, but strict enough that it can never match a
+    shell, a test runner or ourselves.
     """
+    root = Path(proc_root)
     skip_pid = os.getpid() if skip_pid is None else skip_pid
+    ignored = _process_tree(skip_pid, root)
     found: list[RunningClient] = []
-    for pid, argv in _iter_proc_cmdlines(proc_root):
-        if pid == skip_pid:
+    for pid, argv in _iter_proc_cmdlines(root):
+        if pid in ignored:
             continue
         command = " ".join(argv)
-        lowered = command.lower()
-        if any(marker in lowered for marker in APP_MARKERS):
-            continue  # our own launcher/interpreter, not the client
-        if any(pattern.lower() in lowered for pattern in patterns):
+        if any(marker in command.lower() for marker in APP_MARKERS):
+            continue
+        if _looks_like_client(argv, patterns):
             found.append(RunningClient(pid=pid, command=command))
     return found
 
@@ -128,11 +266,15 @@ class WoMicClient:
         on_output: OutputCallback | None = None,
         on_exit: ExitCallback | None = None,
         extract_and_run: bool = False,
+        service_port: int | None = None,
+        media_port: int | None = None,
         extra_env: dict[str, str] | None = None,
     ) -> None:
         self.binary = Path(binary)
         self.transport = validation.transport_label(transport)
         self.target = validation.validate_endpoint(target, self.transport)
+        self.service_port = service_port
+        self.media_port = media_port
         self.on_output = on_output or (lambda line: None)
         self.on_exit = on_exit or (lambda code: None)
         self.extract_and_run = extract_and_run
@@ -145,7 +287,13 @@ class WoMicClient:
     # ------------------------------------------------------------------ state
     @property
     def command(self) -> list[str]:
-        return build_command(self.binary, self.transport, self.target)
+        return build_command(
+            self.binary,
+            self.transport,
+            self.target,
+            service_port=self.service_port,
+            media_port=self.media_port,
+        )
 
     def command_line(self) -> str:
         """Shell-ish rendering for the log pane (quoted, copy/pasteable)."""
@@ -181,8 +329,8 @@ class WoMicClient:
             notes.append(f"{self.binary} is not executable - run: chmod +x {self.binary}")
         if not discovery.loopback_loaded():
             notes.append(
-                "snd-aloop is not loaded: the client will stream but no application "
-                "can capture the audio until 'modprobe snd-aloop' succeeds."
+                "snd-aloop is not loaded, and the client exits immediately with "
+                "'Please first load ALSA snd-aloop.' - load the module first."
             )
         return notes
 

@@ -22,6 +22,7 @@ import time
 import tkinter as tk
 import traceback
 import webbrowser
+from collections import deque
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -49,6 +50,49 @@ LOG_TAGS = {
     "client": {"foreground": "#2b6cb0"},
 }
 
+#: How many lines of client output to keep for exit diagnosis.
+CLIENT_TAIL_LINES = 24
+
+
+#: Tokens used to deduplicate hints: one problem gets explained once.
+_HINT_TOKENS = ("snd-aloop", "fuse", "loopback", "busy", "transport", "port")
+
+
+def _hint_key(text: str) -> str:
+    """A coarse topic key for a hint, so near-duplicates collapse."""
+    lowered = (text or "").lower()
+    for token in _HINT_TOKENS:
+        if token in lowered:
+            return token
+    return lowered[:48]
+
+
+def explain_client_exit(code: int | None, tail: str) -> str:
+    """Turn a client exit into an actionable hint (empty string = nothing to add).
+
+    The real client checks ALSA before anything else and exits with status 2 and
+    "Please first load ALSA snd-aloop." when the loopback card is missing - it
+    will not even try to reach the phone.  Verified against
+    micclient-x86_64.AppImage (2021 build).
+    """
+    text = (tail or "").lower()
+    if "snd-aloop" in text or "cannot get card index for loopback" in text:
+        return (
+            "The client refuses to start until the snd-aloop card exists: click "
+            "'Load snd-aloop' (or run `sudo modprobe snd-aloop`), then Connect again."
+        )
+    if code == 2:
+        return (
+            "Exit code 2 usually means the ALSA loopback device is missing - "
+            "see the system check panel."
+        )
+    if code in (126, 127):
+        return (
+            "Could not execute the client: check the executable bit and, on systems "
+            "without FUSE, tick 'Extract & run'."
+        )
+    return ""
+
 
 class WoMicGui:
     """The whole window."""
@@ -63,9 +107,12 @@ class WoMicGui:
         self.instance: client.WoMicClient | None = None
         self.report: discovery.SystemReport | None = None
         self.last_recording: Path | None = None
+        self._client_tail: deque[str] = deque(maxlen=CLIENT_TAIL_LINES)
         self._busy: set[str] = set()
         self._check_rows: list[tk.Widget] = []
         self._download_active = False
+        self._seen_noise: set[str] = set()
+        self._seen_hints: set[str] = set()
 
         root.title(f"{APP_NAME} {__version__} - WO Mic for Linux")
         root.minsize(940, 620)
@@ -98,6 +145,8 @@ class WoMicGui:
         self.var_autoscroll = tk.BooleanVar(value=s.auto_scroll)
         self.var_level = tk.StringVar(value="no sample yet")
         self.var_target_hint = tk.StringVar(value="")
+        self.var_service_port = tk.StringVar(value=str(s.control_port))
+        self.var_media_port = tk.StringVar(value=str(s.media_port))
 
     # ------------------------------------------------------------------- menu
     def _build_menu(self) -> None:
@@ -214,8 +263,21 @@ class WoMicGui:
             variable=self.var_extract,
         ).pack(side="left")
 
+        ports = ttk.Frame(frame)
+        ports.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        ttk.Label(ports, text="Ports -s / -m:").pack(side="left")
+        ttk.Entry(ports, textvariable=self.var_service_port, width=7).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Entry(ports, textvariable=self.var_media_port, width=7).pack(
+            side="left", padx=(4, 0)
+        )
+        ttk.Label(ports, text="default 8125 / 41925", foreground="#718096").pack(
+            side="left", padx=(6, 0)
+        )
+
         buttons = ttk.Frame(frame)
-        buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        buttons.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.btn_connect = ttk.Button(buttons, text="Connect", command=self.connect)
         self.btn_connect.pack(side="left")
         self.btn_disconnect = ttk.Button(
@@ -235,13 +297,40 @@ class WoMicGui:
         frame = ttk.LabelFrame(parent, text="2. System check", padding=10)
         frame.pack(fill="both", expand=True)
         frame.columnconfigure(0, weight=1)
-
-        self.checks_frame = ttk.Frame(frame)
-        self.checks_frame.grid(row=0, column=0, sticky="nsew")
         frame.rowconfigure(0, weight=1)
 
+        # Scrollable: a machine with many problems must never push the rest of
+        # the window (the audio panel!) off the bottom of the screen.
+        canvas = tk.Canvas(frame, highlightthickness=0, borderwidth=0, height=170)
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+
+        self.checks_frame = ttk.Frame(canvas)
+        window_id = canvas.create_window((0, 0), window=self.checks_frame, anchor="nw")
+
+        def on_inner_configure(_event=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def on_canvas_configure(event) -> None:
+            canvas.itemconfigure(window_id, width=event.width)
+
+        def on_wheel(event) -> None:
+            step = -1 if getattr(event, "num", 0) == 4 else 1 if getattr(event, "num", 0) == 5 else (
+                -1 if getattr(event, "delta", 0) > 0 else 1
+            )
+            canvas.yview_scroll(step, "units")
+
+        self.checks_frame.bind("<Configure>", on_inner_configure)
+        canvas.bind("<Configure>", on_canvas_configure)
+        for widget in (canvas, self.checks_frame):
+            for sequence in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+                widget.bind(sequence, on_wheel)
+        self._checks_canvas = canvas
+
         buttons = ttk.Frame(frame)
-        buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        buttons.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         ttk.Button(buttons, text="Re-run check", command=self.refresh_checks).pack(side="left")
         self.btn_module = ttk.Button(
             buttons, text="Load snd-aloop", command=self.load_module
@@ -304,7 +393,8 @@ class WoMicGui:
         )
 
         ttk.Label(
-            frame, textvariable=self.var_level, font="TkFixedFont", justify="left"
+            frame, textvariable=self.var_level, font="TkFixedFont", justify="left",
+            wraplength=980,
         ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(8, 0))
 
     # ------------------------------------------------------------------ utils
@@ -340,6 +430,10 @@ class WoMicGui:
                         self._handle_worker_error(callback, result)
                     else:
                         callback(result)
+                elif kind == "clientevent":
+                    self._handle_client_line(payload[0])
+                elif kind == "hint":
+                    self._show_hint(payload[0], "error")
                 elif kind == "busy":
                     self._set_busy(*payload)
         except queue.Empty:
@@ -374,6 +468,38 @@ class WoMicGui:
                 self._post("call", done, result)
 
         threading.Thread(target=run, name=getattr(fn, "__name__", "worker"), daemon=True).start()
+
+    def _handle_client_line(self, line: str) -> None:
+        """Log one client line, explaining the ones we recognise (main thread).
+
+        The real client prints alsa-lib noise and then a single actionable
+        sentence ("Please first load ALSA snd-aloop."), so the explanation is
+        worth more than the raw stream.  The last lines are also kept so the
+        exit can be diagnosed with context.
+        """
+        self._client_tail.append(line)
+        diagnosis = client.diagnose(line)
+        if diagnosis is not None:
+            if diagnosis.level == "muted":
+                key = line.strip()
+                if key in self._seen_noise:
+                    return
+                self._seen_noise.add(key)
+                self.log(line, "muted")
+                return
+            level = "error" if diagnosis.level == "error" else "warn"
+            self._show_hint(diagnosis.hint, level)
+        self.log(line, "client")
+
+    def _show_hint(self, text: str, level: str = "warn") -> None:
+        """Log an actionable hint once per topic, however often it appears."""
+        if not text:
+            return
+        key = _hint_key(text)
+        if key in self._seen_hints:
+            return
+        self._seen_hints.add(key)
+        self.log(text, level)
 
     def _set_busy(self, key: str, busy: bool, widget=None, text: str = "", restore: str = "") -> None:
         """Disable a button while its task runs and restore its label afterwards."""
@@ -437,8 +563,13 @@ class WoMicGui:
             self.settings.client_path = str(found)
         devices = audio.list_capture_devices()
         choices = audio.device_choices(devices)
+        current = self.var_device.get().strip()
+        if current and current not in choices:
+            # A device the user typed (e.g. one defined in ~/.asoundrc, or a
+            # plughw alias) must survive the refresh - never silently replace it.
+            choices.insert(0, current)
         self.combo_device.configure(values=choices)
-        if self.var_device.get() not in choices:
+        if not current:
             self.var_device.set(choices[0])
         self.btn_module.configure(
             state="disabled" if discovery.loopback_loaded() else "normal"
@@ -580,7 +711,12 @@ class WoMicGui:
             self.log("Bluetooth pairing is handled by the OS - use 'Connect' to test it.",
                      "muted")
             return
-        self.log(f"Probing {target}:{self.settings.control_port} ...", "muted")
+        try:
+            port = validation.validate_port(self.var_service_port.get(), name="service port")
+        except validation.ValidationError as exc:
+            self.log(f"{exc} Using the default {self.settings.control_port}.", "warn")
+            port = self.settings.control_port
+        self.log(f"Probing {target}:{port} ...", "muted")
 
         def done(result: tuple[bool, str]) -> None:
             ok, message = result
@@ -593,9 +729,7 @@ class WoMicGui:
                     "muted",
                 )
 
-        self._worker(
-            discovery.probe_tcp, target, self.settings.control_port, done=done
-        )
+        self._worker(discovery.probe_tcp, target, port, done=done)
 
     def connect(self) -> None:
         if self.instance and self.instance.is_running:
@@ -604,8 +738,14 @@ class WoMicGui:
         transport = validation.transport_label(self.var_transport.get())
         try:
             target = validation.validate_endpoint(self.var_target.get(), transport)
+            service_port = validation.validate_port(
+                self.var_service_port.get(), name="service port"
+            )
+            media_port = validation.validate_port(
+                self.var_media_port.get(), name="media port"
+            )
         except validation.ValidationError as exc:
-            messagebox.showerror("Invalid target", str(exc))
+            messagebox.showerror("Invalid connection", str(exc))
             self.log(str(exc), "error")
             self.set_status("Error", STATUS_ERROR)
             return
@@ -617,6 +757,11 @@ class WoMicGui:
             return
         self.var_client.set(str(binary))
         self._remember_target()
+        self.settings.control_port = service_port
+        self.settings.media_port = media_port
+        self._seen_noise.clear()
+        self._seen_hints.clear()
+        self._client_tail.clear()
 
         self.set_status("Connecting", STATUS_CONNECTING)
         self._set_busy("connect", True, self.btn_connect, "Connecting...")
@@ -625,12 +770,17 @@ class WoMicGui:
             binary,
             transport,
             target,
-            on_output=lambda line: self._post("log", line, "client"),
+            on_output=self._on_client_line,
             on_exit=self._on_client_exit,
             extract_and_run=self.var_extract.get(),
+            service_port=service_port,
+            media_port=media_port,
             done=self._start_instance,
         )
 
+    def _on_client_line(self, line: str) -> None:
+        """Reader-thread callback: hand the line to the main thread."""
+        self._post("clientevent", line)
     def _start_instance(self, instance: client.WoMicClient) -> None:
         self._set_busy("connect", False, self.btn_connect, restore="Connect")
         # One client at a time: two instances fight over the loopback device.
@@ -641,7 +791,7 @@ class WoMicGui:
             + "\n".join(str(entry) for entry in stale)
             + "\n\nStop it and continue?",
         ):
-            for note in client.terminate_pids([entry.pid for entry in stale]):
+            for note in client.terminate_pids([entry.pid for entry in stale], grace=0.3):
                 self.log(f"stopped other client: {note}", "warn")
         elif stale:
             self.log("Another client is running - leaving it alone, but both may misbehave.", "warn")
@@ -666,9 +816,21 @@ class WoMicGui:
             self.log(f"could not save settings: {exc}", "warn")
 
     def _on_client_exit(self, code: int | None) -> None:
+        tail = "\n".join(self._client_tail)
         self._post("log", f"Client exited with code {code}.", "warn" if code else "muted")
+        hint = explain_client_exit(code, tail)
+        if hint:
+            # Posted as a hint so it is deduplicated against the per-line
+            # diagnosis: the same problem must not be explained twice.
+            self._post("hint", hint)
+            self._post("call", self._recheck_after_failure, code)
         self._post("status", "Idle", STATUS_IDLE)
         self._post("call", self._after_exit, None)
+
+    def _recheck_after_failure(self, _code=None) -> None:
+        """A startup failure means the environment is the story - go look again."""
+        self.log("Re-running the system check to explain the failure above.", "muted")
+        self.refresh_checks()
 
     def _after_exit(self, _result) -> None:
         self.btn_disconnect.configure(state="normal" if self.instance and self.instance.is_running else "disabled")
@@ -733,9 +895,14 @@ class WoMicGui:
         if ok and out.exists():
             self.last_recording = out
             self.btn_play.configure(state="normal")
+            peak = None
+            try:
+                rms, peak = audio.wav_rms(out)
+            except (OSError, ValueError, audio.wave.Error):
+                pass
             self.var_level.set(
-                f"{audio.level_bar(rms)}  {audio.dbfs(rms):7.1f} dBFS  "
-                f"{audio.describe_level(rms)}"
+                f"{audio.level_bar(rms)}  {audio.dbfs(rms):7.1f} dBFS  peak "
+                f"{(peak or 0.0):.2f}  {audio.describe_level(rms, peak)}"
             )
         elif ok:
             self.var_level.set("the recording vanished before it could be analysed")
@@ -840,6 +1007,14 @@ class WoMicGui:
         self.settings.extract_and_run = self.var_extract.get()
         self.settings.audio_device = self.var_device.get()
         self.settings.client_path = self.var_client.get()
+        for var, field, label in (
+            (self.var_service_port, "control_port", "service port"),
+            (self.var_media_port, "media_port", "media port"),
+        ):
+            try:
+                setattr(self.settings, field, validation.validate_port(var.get(), name=label))
+            except validation.ValidationError:
+                pass  # keep the last valid value
         self._remember_target()
         try:
             self.settings.save()

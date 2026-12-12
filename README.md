@@ -5,9 +5,9 @@ Android phone into a microphone for a Linux PC.
 
 ![WoMic-gui window](docs/screenshot.png)
 
-*The screenshot is a real run (the GUI smoke test connecting to a stub client in a
-container with no sound stack). The check panel is doing its job: it reports what is
-missing instead of pretending the microphone works.*
+*A real run: the official client detected (v4.6), the check panel reporting what this
+machine is missing, and a test recording that was actually measured. Nothing here is
+mocked up.*
 
 ## Why
 
@@ -20,19 +20,21 @@ $ ./micclient-x86_64.AppImage -t Wifi 192.168.1.42               # 2. connect th
 $ arecord -c 1 -r 48000 -f S16_LE -D "hw:CARD=Loopback,DEV=1,SUBDEV=0" out.wav  # 3. verify
 ```
 
-WoMic-gui does those for you, watches the client's output, checks the environment
-*before* you wonder why nothing records, and measures a test recording so "silence"
-is reported as silence rather than assumed to work.
+...and, when it fails, decoding messages like `Please first load ALSA snd-aloop.` or
+`Cannot get card index for Loopback`. WoMic-gui does the bookkeeping: it finds and
+verifies the client, prepares the environment, runs it with the right arguments,
+watches its output, explains what it means, and measures a test recording so silence
+is reported as silence instead of being assumed to work.
 
 ## What it does / does not do
 
 | Does | Does not |
 |---|---|
-| Drives the official client with validated arguments | Reimplement the WO Mic protocol |
-| Finds, verifies and can download `micclient-x86_64.AppImage` | Bundle or modify the client |
+| Drives the official client with validated arguments (`-t`, `-s`, `-m`) | Reimplement the WO Mic protocol |
+| Finds, verifies, versions and can download `micclient-x86_64.AppImage` | Bundle or modify the client |
 | Reports `snd-aloop`, ALSA, FUSE and tool availability | Touch your audio configuration |
-| Streams the client log, connect/disconnect, uptime | Pair Bluetooth devices (the OS does that) |
-| Records a test sample and measures RMS/dBFS | Support non-x86_64 machines (no official client) |
+| Streams the client log, explains known failures, connect/disconnect/uptime | Pair Bluetooth devices (the OS does that) |
+| Records a test sample and measures RMS/dBFS/peak | Support non-x86_64 machines (no official client) |
 
 The client stays the source of truth for the audio; this project is the missing
 front-end.
@@ -68,15 +70,17 @@ $ ./bin/womic-gui
 
 1. **Connection** — pick Wi-Fi (IP address) or Bluetooth (MAC address), point at the
    client binary, then *Connect*. The target field remembers what you typed before,
-   *Check phone* probes TCP 8125 to tell "network problem" apart from "audio problem",
-   and *Extract & run* covers machines where the AppImage cannot self-mount
-   (`APPIMAGE_EXTRACT_AND_RUN=1`).
-2. **System check** — live pass/warn/fail list for the client binary, `snd-aloop`,
-   the Loopback sound card, `arecord`/`aplay`, FUSE and privilege helpers, each with a
-   concrete fix. *Load snd-aloop* tries `pkexec`, `sudo -n` and `doas` for you.
-3. **Log** — everything the client prints, timestamped, copyable, saveable.
-   **Virtual microphone test** records from the loopback device, shows a level meter
-   and tells you which device actually carries sound.
+   *Check phone* probes the control port to tell "network problem" apart from "audio
+   problem", the ports row maps to the client's `-s`/`-m`, and *Extract & run* covers
+   machines where the AppImage cannot self-mount (`APPIMAGE_EXTRACT_AND_RUN=1`).
+2. **System check** — a scrollable pass/warn/fail list for the client binary, its
+   version, `snd-aloop`, the Loopback sound card, `arecord`/`aplay`, FUSE and
+   privilege helpers, each with a concrete fix. *Load snd-aloop* tries `pkexec`,
+   `sudo -n` and `doas` for you.
+3. **Log** — everything the client prints, timestamped, copyable, saveable, with a
+   plain-language hint the first time a known failure appears. **Virtual microphone
+   test** records from the loopback device and reports a level meter plus a verdict
+   ("silence", "clipping", "spiky - wrong device", ...).
 
 </details>
 
@@ -89,30 +93,69 @@ $ python3 -m womic_gui --check              # pre-flight report (exit 1 if block
 $ python3 -m womic_gui --check --json       # same, machine readable
 $ python3 -m womic_gui --devices            # ALSA capture devices + device strings to try
 $ python3 -m womic_gui --connect Wifi 192.168.1.42   # run the client in the foreground
+$ python3 -m womic_gui --connect Wifi 192.168.1.42 --service-port 9000 --media-port 9001
 ```
 
-`--check` looks like this on a machine that is *not* ready (real output):
+Real output from a machine where the client is present but `snd-aloop` is not:
 
 ```text
-[ FAIL ] WO Mic client: micclient-x86_64.AppImage not found
-          -> Use 'Download client' in the GUI, or run: curl -L -o micclient-x86_64.AppImage https://wolicheng.com/womic/softwares/micclient-x86_64.AppImage
+$ ./bin/womic-gui --check
+[  OK  ] WO Mic client: /home/you/Downloads/micclient-x86_64.AppImage
+[  OK  ] Client version: v4.6
 [ FAIL ] ALSA: /proc/asound is missing - no ALSA sound stack in this environment
 [ WARN ] arecord: arecord not on $PATH (needed to record/verify the virtual microphone)
-          -> Install alsa-utils to get arecord.
-[ WARN ] FUSE (AppImage): fusermount not found
-          -> Without FUSE the AppImage cannot self-mount: tick 'Extract & run' in the GUI.
+
+$ ./bin/womic-gui --connect Wifi 127.0.0.1
+client: /home/you/Downloads/micclient-x86_64.AppImage (v4.6)
+warning: snd-aloop is not loaded, and the client exits immediately with
+         'Please first load ALSA snd-aloop.' - load the module first.
+$ /home/you/Downloads/micclient-x86_64.AppImage -t Wifi 127.0.0.1
+[client] ALSA lib pcm.c:2722:(snd_pcm_open_noupdate) Unknown PCM plughw:CARD=Loopback,DEV=0,SUBDEV=0
+[client] Please first load ALSA snd-aloop.
+[hint]   The client refuses to start without the loopback card. Click 'Load snd-aloop'
+         (or run: sudo modprobe snd-aloop) and connect again.
+client exited with code 2
 ```
+
+## What the client actually does
+
+Verified against `micclient-x86_64.AppImage` (**v4.6**) rather than assumed, because
+the community scripts only document `-t`:
+
+```text
+micclient [options] <server address>
+Options
+	-t type 	type can be WIFI or Bluetooth
+	-s port 	Service port
+	-m port 	Media port
+	-v 		Print version and exit
+	-h 		Print this message and exit
+```
+
+* `-s` / `-m` are the control (8125) and media (41925) ports; the GUI passes them only
+  when you change them.
+* `-v` prints `WO Mic Client` / `v4.6` **even when the client cannot start**, which is
+  how the version row in the check panel works.
+* It checks ALSA *before* anything else and **exits with code 2** ("Please first load
+  ALSA snd-aloop.") if the loopback card is missing — it will not even try to reach
+  the phone. WoMic-gui says so before you connect instead of letting you wonder.
+* It opens `plughw:CARD=Loopback,DEV=0,SUBDEV=0`, so capture from the matching device
+  on the other half of the loopback. Because the subdevice pairing differs between
+  kernel versions, the app offers several candidates and **measures** which one carries
+  sound.
+* Exit codes: `1` = usage, `2` = no loopback card, `255` = bad option/transport.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `Cannot open a window` | No graphical session (SSH, container) | Use `--check`, or run it inside your desktop session |
+| Client exits instantly, code 2 | `snd-aloop` not loaded | **Load snd-aloop**, then Connect again |
 | Client exits instantly with `libfuse.so.2` error | AppImage cannot self-mount | Tick **Extract & run**, or install `libfuse2` |
-| Client connects, but apps record silence | `snd-aloop` not loaded, or wrong device | **Load snd-aloop**, then use **Record test** to find the device that carries audio |
-| Every loopback device is silent | Card muted | `amixer -c Loopback sset all unmute` |
-| `Check phone` fails | Phone server not started, different network, firewall | Start the Wi-Fi server in the app; allow TCP 8125 + UDP 41925 |
-| "A WO Mic client is already running" | An earlier instance survived | Let the dialog stop it, or `pkill -INT micclient` |
+| Client connects, but apps record silence | Wrong loopback device, or muted card | **Record test** to find the device that carries audio; `amixer -c Loopback sset all unmute` |
+| Level meter says "spiky, near-silent" | Right device, but uninitialised output | Try the next device in the list |
+| `Check phone` fails | Phone server not started, other network, firewall | Start the Wi-Fi server in the app; allow TCP 8125 + UDP 41925 |
+| "Another WO Mic client is already running" | An earlier instance survived | Let the dialog stop it, or `pkill -INT micclient` |
 | Bluetooth connect fails | Wrong address format or not paired | Use `1A:2B:3C:4D:5E:6F` (bare `1A2B3C4D5E6F` also works) and pair in the OS first |
 | `... has a leading zero in an octet` | `192.168.001.7` | `192.168.1.7` |
 
@@ -123,53 +166,66 @@ rather than hardcoding one.
 ## Testing
 
 ```console
-$ python3 -m unittest discover -s tests -t .     # 93 unit tests, ~1.3 s
+$ python3 -m unittest discover -s tests -t .     # 114 unit tests, ~1.5 s
 ```
 
-The suite covers the parts that break silently: address/MAC parsing, atomic settings
+The suite covers what breaks silently: address/MAC/port parsing, atomic settings
 writes, `/proc/asound` parsing, AppImage detection and download verification (against a
 local HTTP server), ALSA command lines, RMS/dBFS maths on synthetic PCM, process
-lifecycle — including a real start/stop round trip against a stub client — and the CLI
-modes.
+lifecycle (real start/stop round trips against stub clients), client-output diagnosis,
+`/proc` scanning — including the case where the GUI's own shell happens to mention the
+client — and the CLI modes.
 
-The window itself is exercised by a headless smoke test that builds the real Tk window,
-lets the system check finish, connects to a stub client, asserts the status pill, the
-buttons and the log content, then disconnects:
+The window itself is exercised by a headless smoke test with three phases:
 
 ```console
-$ xvfb-run -s "-screen 0 1280x800x24" python3 scripts/gui_smoke.py [--screenshot out.png]
+$ xvfb-run -s "-screen 0 1280x800x24" python3 scripts/gui_smoke.py \
+      --real-client ~/Downloads/micclient-x86_64.AppImage \
+      --device hw:CARD=Loopback,DEV=1,SUBDEV=0 \
+      --screenshot out.png
 ```
 
-It redirects `XDG_CONFIG_HOME` to a temporary directory, so your settings are never
-touched.
+1. **Stub client** — deterministic happy path: the window builds, the check renders,
+   connect works, the status pill counts up, the log receives the client's argv, and
+   disconnect sends SIGINT.
+2. **Real client** — starts the actual AppImage and asserts that either it runs or its
+   refusal is explained, and that nothing gets stuck.
+3. **Audio test** — records from a real device with `arecord` and asserts that a level
+   reading was produced and analysed.
+
+It redirects `XDG_CONFIG_HOME` to a temporary directory and stubs the modal dialogs, so
+your settings are never touched and it can never block.
 
 ## Layout
 
 ```
 womic_gui/
-  validation.py   IPv4 / Bluetooth parsing with actionable errors
+  validation.py   IPv4 / Bluetooth / port parsing with actionable errors
   config.py       XDG settings file, written atomically, corruption-tolerant
-  discovery.py    client lookup + download, /proc/asound probing, system report
-  audio.py        ALSA device discovery, arecord/aplay commands, RMS/dBFS analysis
-  client.py       process manager: validated argv, streamed log, /proc scan, signals
+  discovery.py    client lookup, download + version probe, /proc/asound, system report
+  audio.py        ALSA device discovery, arecord/aplay commands, RMS/dBFS/peak analysis
+  client.py       process manager: validated argv, streamed log, /proc scan, signals,
+                  known-message diagnosis
   app.py          the Tkinter window (Tk touched from the main thread only)
   __main__.py     CLI: --check, --devices, --connect, GUI by default
 bin/womic-gui     run from a checkout     install.sh   per-user install
 scripts/gui_smoke.py  headless GUI smoke test (and screenshots)
 ```
 
-Nothing outside the standard library is required, and the core modules never touch
-Tk, a display or a sound card — which is why they are testable anywhere.
+Nothing outside the standard library is required, and the core modules never touch Tk,
+a display or a sound card — which is why they are testable anywhere.
 
 ## Notes and limitations
 
 * Not affiliated with wolicheng.com. The WO Mic client is their software; this project
   only starts it, watches it and prepares the environment. Client downloads come from
-  their official URL.
+  their official URL over HTTPS and are rejected unless the payload is a real ELF
+  binary.
 * Wi-Fi and Bluetooth only — the Linux client documents no USB transport.
 * `snd-aloop` is an ALSA module; under PipeWire the Loopback card shows up as an ALSA
   device and can be selected as usual.
 * There is no automatic phone discovery: the app shows the IP, and you type it here.
 * Loading kernel modules needs root, so that one action will show your desktop's
-  authentication dialog.
+  authentication dialog. Without `pkexec`/`sudo`/`doas`, the GUI tells you the command
+  to run yourself.
 * MIT licensed (see `LICENSE`).

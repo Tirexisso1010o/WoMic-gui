@@ -1,18 +1,24 @@
 """Headless GUI smoke test: build the real window, drive it, prove it works.
 
-This is the closest thing to running the GUI by hand without a human: it
-creates the Tk window, lets the background system check finish, connects to a
-stub client that behaves like ``micclient-x86_64.AppImage`` (same argv, same
-"disconnect on SIGINT" behaviour), checks the status pill and the log, then
-disconnects.  It never touches your real settings (XDG_CONFIG_HOME is pointed
-at a temporary directory) and it stubs the modal dialogs so it can never block
-waiting for a click.
+Two phases:
 
-    DISPLAY=:99 python3 scripts/gui_smoke.py
+1. **Stub client** - a script that speaks the same argv and disconnects on
+   SIGINT, so the happy path (connect, status pill, log, disconnect) is asserted
+   deterministically on any machine.
+2. **Real client** (``--real-client``) - the actual ``micclient-x86_64.AppImage``
+   if you have it.  Its behaviour depends on the host (it refuses to start
+   without snd-aloop), so the assertions are about *what the GUI did with it*:
+   the output reached the log, the failure was explained, and nothing got stuck.
+
+It never touches your real settings (XDG_CONFIG_HOME is redirected to a temporary
+directory) and it stubs the modal dialogs, so it cannot block or clobber
+anything.  Needs a display; on a headless machine run it under Xvfb:
+
     DISPLAY=:99 python3 scripts/gui_smoke.py --screenshot docs/screenshot.png
+    DISPLAY=:99 python3 scripts/gui_smoke.py \
+        --real-client ~/Downloads/micclient-x86_64.AppImage
 
-Exit code 0 = every check passed.  Needs a display: on a headless machine run
-it under Xvfb (``xvfb-run -s "-screen 0 1280x800x24" python3 scripts/gui_smoke.py``).
+Exit code 0 = every check passed.
 """
 
 from __future__ import annotations
@@ -47,6 +53,9 @@ print("streaming into the snd-aloop card ...", flush=True)
 while True:
     time.sleep(0.05)
 '''
+
+#: Any of these in the log means the GUI explained why the real client failed.
+REAL_CLIENT_EXPLANATIONS = ("snd-aloop", "Load snd-aloop", "libfuse", "Extract & run")
 
 
 class FakeDialogs:
@@ -99,7 +108,10 @@ def screenshot(path: Path, size: str) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--client", help="use this client binary instead of a stub")
+    parser.add_argument("--real-client", type=Path,
+                        help="also drive the real micclient AppImage (phase 2)")
+    parser.add_argument("--device",
+                        help="run the audio test against this ALSA device (phase 3)")
     parser.add_argument("--screenshot", type=Path, help="write a PNG screenshot here")
     parser.add_argument("--screen-size", default="1280x800", help="for x11grab")
     parser.add_argument("--geometry", default="1280x800+0+0", help="window geometry")
@@ -115,12 +127,14 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["XDG_CONFIG_HOME"] = tmp.name  # never touch the real settings file
     os.environ["WOMIC_GUI_NO_OPEN"] = "1"     # do not launch xdg-open
 
-    if args.client:
-        client_path = Path(args.client)
-    else:
-        client_path = Path(tmp.name) / discovery.CLIENT_FILENAME
-        client_path.write_text(STUB_CLIENT.format(python=sys.executable), encoding="utf-8")
-        client_path.chmod(client_path.stat().st_mode | stat.S_IXUSR)
+    stub = Path(tmp.name) / discovery.CLIENT_FILENAME
+    stub.write_text(STUB_CLIENT.format(python=sys.executable), encoding="utf-8")
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+
+    real = args.real_client
+    if real is not None and not real.is_file():
+        print(f"error: --real-client {real} is not a file")
+        return 2
 
     dialogs = FakeDialogs()
     app_module.messagebox = dialogs  # type: ignore[assignment]
@@ -128,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = config.Settings(
         transport="Wifi",
         wifi_host="192.168.1.42",
-        client_path=str(client_path),
+        client_path=str(real or stub),
         geometry=args.geometry,
         record_dir=str(Path(tmp.name) / "recordings"),
     )
@@ -146,14 +160,15 @@ def main(argv: list[str] | None = None) -> int:
     window = app_module.WoMicGui(root, settings)
     pump(root, args.settle)
 
-    print("1. window and system check")
+    # ------------------------------------------------------------------ phase 1
+    print("1. window and stub client (happy path)")
+    window.var_client.set(str(stub))
     expect(window.root.winfo_exists() == 1, "window exists")
     expect("WoMic-gui" in window.root.title(), f"title is {window.root.title()!r}")
     expect(window.report is not None, "system report produced")
     expect(bool(window._check_rows), "system check rows rendered")
     expect(not window.btn_connect.instate(["disabled"]), "Connect button enabled")
 
-    print("2. connect to the client")
     window.connect()
     pump(root, max(args.settle, 2.5))
     log = window.log_widget.get("1.0", "end")
@@ -165,15 +180,53 @@ def main(argv: list[str] | None = None) -> int:
            "client output with the expected argv appears in the log")
     expect("Downloading" not in window.var_status.get(), "no download in progress")
 
-    if args.screenshot:
-        screenshot(args.screenshot, args.screen_size)
-
-    print("3. disconnect")
     window.disconnect()
     pump(root, args.settle + 1.0)
     expect(window.var_status.get() == "Idle", f"status back to Idle ({window.var_status.get()!r})")
-    log = window.log_widget.get("1.0", "end")
-    expect("SIGINT" in log, "the client was stopped with SIGINT")
+    expect("SIGINT" in window.log_widget.get("1.0", "end"), "the client was stopped with SIGINT")
+
+    # ------------------------------------------------------------------ phase 2
+    if real is not None:
+        print(f"2. real client: {real}")
+        window.var_client.set(str(real))
+        window.refresh_checks()
+        pump(root, max(args.settle, 2.5))
+        version = discovery.client_version(real)
+        print(f"   client -v reports: {version or 'unknown'}")
+        expect(version is not None, "the client identifies itself")
+
+        window.connect()
+        pump(root, max(args.settle, 3.0) + 2.0)
+        log = window.log_widget.get("1.0", "end")
+        started = window.instance is not None and window.instance.is_running
+        explained = any(token in log for token in REAL_CLIENT_EXPLANATIONS)
+        expect(started or explained, "the client runs, or its refusal is explained")
+        expect(window.var_status.get() != "Connecting",
+               f"status is not stuck on Connecting ({window.var_status.get()!r})")
+        if started:
+            window.disconnect()
+            pump(root, args.settle + 1.0)
+        else:
+            expect(window.var_status.get() == "Idle",
+                   f"a failed start returns the pill to Idle ({window.var_status.get()!r})")
+
+    # ------------------------------------------------------------------ phase 3
+    if args.device:
+        print(f"3. virtual microphone test on {args.device}")
+        window.var_device.set(args.device)
+        window.var_seconds.set(2)
+        window.record_test()
+        pump(root, 2.0 + args.settle + 2.0)  # arecord -d 2 plus analysis
+        level = window.var_level.get()
+        print(f"   level: {level}")
+        expect("dBFS" in level, "the audio test produced a level reading")
+        expect(not level.startswith("failed"), "the recording was analysed, not rejected")
+        expect(window.var_status.get() == "Idle",
+               f"status returned to Idle after recording ({window.var_status.get()!r})")
+
+    if args.screenshot:
+        # Taken last so the screenshot shows the finished state, level included.
+        screenshot(args.screenshot, args.screen_size)
 
     print("4. shutdown")
     root.destroy()

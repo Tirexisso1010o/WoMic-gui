@@ -196,8 +196,20 @@ def level_bar(value: float, width: int = 28) -> str:
     return "[" + "#" * filled + "." * (width - filled) + "]"
 
 
-def describe_level(rms: float) -> str:
-    """Plain-language verdict used by the Test panel."""
+def describe_level(rms: float, peak: float | None = None) -> str:
+    """Plain-language verdict used by the Test panel.
+
+    ``peak`` is optional but sharpens the diagnosis a lot: an uninitialised or
+    wrong device often yields *garbage* - a few samples near full scale with a
+    very low average - which looks like "quiet audio" unless you also look at
+    the peak.  Observed for real with ``arecord`` on a PCM that returns
+    uninitialised buffers.
+    """
+    if peak is not None and peak > 0.9 and rms < 0.05:
+        return (
+            "spiky, near-silent signal - usually the wrong device or an "
+            "uninitialised buffer, not speech"
+        )
     if rms <= 0.0005:
         return "silence - wrong subdevice, muted card, or the phone is not streaming"
     if rms < 0.01:
@@ -245,7 +257,7 @@ def record_test(
     except (OSError, ValueError, wave.Error) as exc:
         return False, f"could not analyse {out_path.name}: {exc}", 0.0
     message = (
-        f"{out_path.name}: {describe_level(rms)} "
+        f"{out_path.name}: {describe_level(rms, peak)} "
         f"(RMS {rms:.4f} / {dbfs(rms):.1f} dBFS, peak {peak:.2f})"
     )
     return True, message, rms

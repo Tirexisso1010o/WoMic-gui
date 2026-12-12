@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import http.server
+import os
 import stat
 import tempfile
 import threading
@@ -78,8 +79,26 @@ class LoopbackDetectionTests(unittest.TestCase):
         self.assertIsNone(discovery.loopback_card(path))
 
 
-class ClientSearchTests(unittest.TestCase):
+class HomeIsolated(unittest.TestCase):
+    """Point $HOME at an empty temp dir so a real client in ~/Downloads cannot leak in."""
+
     def setUp(self):
+        self._home = tempfile.TemporaryDirectory()
+        self.addCleanup(self._home.cleanup)
+        self._old_home = os.environ.get("HOME")
+        os.environ["HOME"] = self._home.name
+        self.addCleanup(self._restore_home)
+
+    def _restore_home(self):
+        if self._old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._old_home
+
+
+class ClientSearchTests(HomeIsolated):
+    def setUp(self):
+        super().setUp()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -214,7 +233,7 @@ class DownloadTests(unittest.TestCase):
         self.assertFalse(dest.exists())
 
 
-class SystemReportTests(unittest.TestCase):
+class SystemReportTests(HomeIsolated):
     def test_report_has_the_expected_checks(self):
         report = discovery.system_report()
         names = [check.name for check in report.checks]
