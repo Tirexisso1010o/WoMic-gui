@@ -44,6 +44,8 @@ class Settings:
     record_dir: str = field(default_factory=lambda: str(default_record_dir()))
     auto_load_module: bool = True
     auto_scroll: bool = True
+    extract_and_run: bool = False
+    geometry: str = ""
     recent_hosts: list[str] = field(default_factory=list)
 
     # ---------------------------------------------------------------- dicts

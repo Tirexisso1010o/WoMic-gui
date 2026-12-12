@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=WoMic-gui
+GenericName=Wireless microphone for Linux
+Comment=Connect your phone to this computer as a microphone (WO Mic Linux client)
+Exec=/opt/womic-gui/bin/womic-gui
+Icon=womic-gui
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+Keywords=microphone;womic;audio;phone;alsa;
+StartupNotify=true

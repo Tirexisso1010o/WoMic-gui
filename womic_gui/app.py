@@ -1,0 +1,859 @@
+"""The Tkinter desktop window.
+
+Design rules that keep this file honest:
+
+* Tk is only ever touched from the main thread.  Every slow operation (system
+  probe, download, connect, disconnect, audio test) runs in a daemon thread and
+  reports back through a queue that the main loop drains with ``after()``.
+* Nothing here knows how the WO Mic client works: it calls the pure functions in
+  :mod:`womic_gui.client`, :mod:`womic_gui.audio` and
+  :mod:`womic_gui.discovery`, so behaviour is covered by the unit tests.
+* Failures are shown in the log pane with an actionable hint, never silently
+  swallowed and never a bare traceback dialog.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import threading
+import time
+import tkinter as tk
+import traceback
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+from . import APP_NAME, __version__, audio, client, config, discovery, validation
+
+STATUS_IDLE = "idle"
+STATUS_CONNECTING = "connecting"
+STATUS_CONNECTED = "connected"
+STATUS_ERROR = "error"
+
+PILL_COLOURS = {
+    STATUS_IDLE: "#5c6b7a",
+    STATUS_CONNECTING: "#b7791f",
+    STATUS_CONNECTED: "#2f855a",
+    STATUS_ERROR: "#c53030",
+}
+
+LOG_TAGS = {
+    "info": {"foreground": "#1a202c"},
+    "muted": {"foreground": "#718096"},
+    "good": {"foreground": "#276749"},
+    "warn": {"foreground": "#b7791f"},
+    "error": {"foreground": "#c53030"},
+    "client": {"foreground": "#2b6cb0"},
+}
+
+
+class WoMicGui:
+    """The whole window."""
+
+    POLL_MS = 120
+    TICK_MS = 1000
+
+    def __init__(self, root: tk.Tk, settings: config.Settings | None = None) -> None:
+        self.root = root
+        self.settings = settings or config.Settings.load()
+        self.queue: queue.Queue[tuple] = queue.Queue()
+        self.instance: client.WoMicClient | None = None
+        self.report: discovery.SystemReport | None = None
+        self.last_recording: Path | None = None
+        self._busy: set[str] = set()
+        self._check_rows: list[tk.Widget] = []
+        self._download_active = False
+
+        root.title(f"{APP_NAME} {__version__} - WO Mic for Linux")
+        root.minsize(940, 620)
+        if self.settings.geometry:
+            root.geometry(self.settings.geometry)
+        else:
+            root.geometry("1040x700")
+
+        self._build_vars()
+        self._build_menu()
+        self._build_layout()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.log(f"{APP_NAME} {__version__} - WO Mic for Linux", "muted")
+        self.log("Tip: start the WO Mic app on the phone, pick Wi-Fi or Bluetooth, "
+                 "then connect here.", "muted")
+        self.refresh_checks()
+        self.root.after(self.POLL_MS, self._drain)
+
+    # ------------------------------------------------------------------ state
+    def _build_vars(self) -> None:
+        s = self.settings
+        self.var_transport = tk.StringVar(value=s.transport)
+        self.var_target = tk.StringVar(value=s.target())
+        self.var_client = tk.StringVar(value=s.client_path)
+        self.var_status = tk.StringVar(value="Idle")
+        self.var_device = tk.StringVar(value=s.audio_device or audio.DOC_DEVICE)
+        self.var_seconds = tk.IntVar(value=max(1, min(60, s.record_seconds)))
+        self.var_extract = tk.BooleanVar(value=s.extract_and_run)
+        self.var_autoscroll = tk.BooleanVar(value=s.auto_scroll)
+        self.var_level = tk.StringVar(value="no sample yet")
+        self.var_target_hint = tk.StringVar(value="")
+
+    # ------------------------------------------------------------------- menu
+    def _build_menu(self) -> None:
+        menubar = tk.Menu(self.root)
+
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Save log as...", command=self.save_log)
+        file_menu.add_command(label="Open settings folder", command=self.open_config_dir)
+        file_menu.add_separator()
+        file_menu.add_command(label="Quit", command=self.on_close)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        tools_menu = tk.Menu(menubar, tearoff=0)
+        tools_menu.add_command(label="Re-run system check", command=self.refresh_checks)
+        tools_menu.add_command(label="Load snd-aloop module", command=self.load_module)
+        tools_menu.add_command(label="Download WO Mic client",
+                               command=self.download_client)
+        tools_menu.add_separator()
+        tools_menu.add_command(label="Locate client binary...",
+                               command=self.browse_client)
+        menubar.add_cascade(label="Tools", menu=tools_menu)
+
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="WO Mic Linux instructions",
+                              command=lambda: webbrowser.open(discovery.DOCS_URL))
+        help_menu.add_command(label="About", command=self.about)
+        menubar.add_cascade(label="Help", menu=help_menu)
+
+        self.root.config(menu=menubar)
+
+    # ----------------------------------------------------------------- layout
+    def _build_layout(self) -> None:
+        self._build_header()
+
+        body = ttk.Frame(self.root, padding=(10, 6))
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=0, minsize=430)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        left = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.rowconfigure(0, weight=1)
+        right.columnconfigure(0, weight=1)
+
+        self._build_connection(left)
+        self._build_checks(left)
+        self._build_log(right)
+        self._build_audio(body)
+
+    def _build_header(self) -> None:
+        header = tk.Frame(self.root, background="#1a202c")
+        header.pack(fill="x")
+        tk.Label(
+            header,
+            text="WO Mic for Linux",
+            background="#1a202c",
+            foreground="#f7fafc",
+            font=("TkDefaultFont", 13, "bold"),
+            padx=12,
+            pady=8,
+        ).pack(side="left")
+        self.pill = tk.Label(
+            header,
+            textvariable=self.var_status,
+            background=PILL_COLOURS[STATUS_IDLE],
+            foreground="#ffffff",
+            font=("TkDefaultFont", 10, "bold"),
+            padx=14,
+            pady=4,
+        )
+        self.pill.pack(side="right", padx=12, pady=8)
+
+    def _build_connection(self, parent: tk.Widget) -> None:
+        frame = ttk.LabelFrame(parent, text="1. Connection", padding=10)
+        frame.pack(fill="x", pady=(0, 8))
+        frame.columnconfigure(1, weight=1)
+
+        radios = ttk.Frame(frame)
+        radios.grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Radiobutton(
+            radios, text="Wi-Fi", value="Wifi", variable=self.var_transport,
+            command=self._on_transport_change,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            radios, text="Bluetooth", value="Bluetooth", variable=self.var_transport,
+            command=self._on_transport_change,
+        ).pack(side="left", padx=(12, 0))
+
+        ttk.Label(frame, text="Target:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.combo_target = ttk.Combobox(
+            frame, textvariable=self.var_target, values=self.settings.recent_hosts
+        )
+        self.combo_target.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(8, 0))
+        self.var_target.trace_add("write", lambda *_: self._update_target_hint())
+
+        ttk.Label(frame, textvariable=self.var_target_hint, foreground="#4a5568").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(2, 0)
+        )
+
+        ttk.Label(frame, text="Client binary:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.entry_client = ttk.Entry(frame, textvariable=self.var_client)
+        self.entry_client.grid(row=3, column=1, sticky="ew", pady=(8, 0))
+        ttk.Button(frame, text="Browse...", command=self.browse_client, width=10).grid(
+            row=3, column=2, sticky="e", pady=(8, 0), padx=(6, 0)
+        )
+
+        extras = ttk.Frame(frame)
+        extras.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        ttk.Checkbutton(
+            extras, text="Extract && run (use when AppImage/FUSE fails)",
+            variable=self.var_extract,
+        ).pack(side="left")
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        self.btn_connect = ttk.Button(buttons, text="Connect", command=self.connect)
+        self.btn_connect.pack(side="left")
+        self.btn_disconnect = ttk.Button(
+            buttons, text="Disconnect", command=self.disconnect, state="disabled"
+        )
+        self.btn_disconnect.pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Check phone", command=self.check_phone).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(buttons, text="Download client", command=self.download_client).pack(
+            side="left", padx=(6, 0)
+        )
+
+        self._update_target_hint()
+
+    def _build_checks(self, parent: tk.Widget) -> None:
+        frame = ttk.LabelFrame(parent, text="2. System check", padding=10)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(0, weight=1)
+
+        self.checks_frame = ttk.Frame(frame)
+        self.checks_frame.grid(row=0, column=0, sticky="nsew")
+        frame.rowconfigure(0, weight=1)
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(buttons, text="Re-run check", command=self.refresh_checks).pack(side="left")
+        self.btn_module = ttk.Button(
+            buttons, text="Load snd-aloop", command=self.load_module
+        )
+        self.btn_module.pack(side="left", padx=(6, 0))
+
+    def _build_log(self, parent: tk.Widget) -> None:
+        frame = ttk.LabelFrame(parent, text="Log", padding=10)
+        frame.grid(row=0, column=0, sticky="nsew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+
+        self.log_widget = ScrolledText(
+            frame, wrap="word", height=20, state="disabled",
+            font="TkFixedFont", background="#ffffff",
+        )
+        self.log_widget.grid(row=0, column=0, sticky="nsew")
+        for tag, options in LOG_TAGS.items():
+            self.log_widget.tag_configure(tag, **options)
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(buttons, text="Copy", command=self.copy_log, width=8).pack(side="left")
+        ttk.Button(buttons, text="Save as...", command=self.save_log, width=10).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Button(buttons, text="Clear", command=self.clear_log, width=8).pack(
+            side="left", padx=(6, 0)
+        )
+        ttk.Checkbutton(buttons, text="Auto-scroll", variable=self.var_autoscroll).pack(
+            side="right"
+        )
+
+        self._build_audio(frame)
+
+    def _build_audio(self, parent: tk.Widget) -> None:
+        frame = ttk.LabelFrame(parent, text="3. Virtual microphone test", padding=10)
+        frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        frame.columnconfigure(1, weight=1)
+
+        ttk.Label(frame, text="ALSA device:").grid(row=0, column=0, sticky="w")
+        self.combo_device = ttk.Combobox(
+            frame, textvariable=self.var_device, values=audio.device_choices([])
+        )
+        self.combo_device.grid(row=0, column=1, sticky="ew", padx=(6, 12))
+
+        ttk.Label(frame, text="Seconds:").grid(row=0, column=2, sticky="w")
+        ttk.Spinbox(frame, from_=1, to=60, textvariable=self.var_seconds, width=5).grid(
+            row=0, column=3, sticky="w", padx=(6, 12)
+        )
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=0, column=4, sticky="e")
+        self.btn_record = ttk.Button(buttons, text="Record test", command=self.record_test)
+        self.btn_record.pack(side="left")
+        self.btn_play = ttk.Button(
+            buttons, text="Play", command=self.play_test, state="disabled"
+        )
+        self.btn_play.pack(side="left", padx=(6, 0))
+        ttk.Button(buttons, text="Open folder", command=self.open_recordings).pack(
+            side="left", padx=(6, 0)
+        )
+
+        ttk.Label(
+            frame, textvariable=self.var_level, font="TkFixedFont", justify="left"
+        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(8, 0))
+
+    # ------------------------------------------------------------------ utils
+    def log(self, text: str, tag: str = "info") -> None:
+        """Append one line to the log pane (main thread only)."""
+        stamp = time.strftime("%H:%M:%S")
+        self.log_widget.configure(state="normal")
+        self.log_widget.insert("end", f"[{stamp}] {text}\n", tag)
+        if self.var_autoscroll.get():
+            self.log_widget.see("end")
+        self.log_widget.configure(state="disabled")
+
+    def set_status(self, text: str, level: str = STATUS_IDLE) -> None:
+        self.var_status.set(text)
+        self.pill.configure(background=PILL_COLOURS.get(level, PILL_COLOURS[STATUS_IDLE]))
+
+    def _post(self, kind: str, *payload) -> None:
+        self.queue.put((kind, *payload))
+
+    def _drain(self) -> None:
+        try:
+            while True:
+                kind, *payload = self.queue.get_nowait()
+                if kind == "log":
+                    self.log(payload[0], payload[1] if len(payload) > 1 else "info")
+                elif kind == "status":
+                    self.set_status(payload[0], payload[1])
+                elif kind == "checks":
+                    self._render_checks(payload[0])
+                elif kind == "call":
+                    callback, result = payload
+                    if isinstance(result, Exception):
+                        self._handle_worker_error(callback, result)
+                    else:
+                        callback(result)
+                elif kind == "busy":
+                    self._set_busy(*payload)
+        except queue.Empty:
+            pass
+        self.root.after(self.POLL_MS, self._drain)
+
+    def _handle_worker_error(self, callback, error: Exception) -> None:
+        """Report a background failure and put the widgets back in a usable state."""
+        name = getattr(callback, "__name__", "task")
+        if name.startswith("<"):
+            name = type(error).__name__
+        self.log(f"{name}: {error}", "error")
+        if isinstance(error, (client.ClientError, validation.ValidationError)):
+            self.log("See the hint above; nothing else was changed.", "muted")
+        self.set_status("Error", STATUS_ERROR)
+        # Idempotent reset: a failed task must never leave a button stuck on
+        # "...ing" or block the next attempt.
+        self._set_busy("connect", False, self.btn_connect, restore="Connect")
+        self._set_busy("record", False, self.btn_record, restore="Record test")
+        self._download_active = False
+
+    def _worker(self, fn, *args, done=None, **kwargs) -> None:
+        """Run *fn* off the main thread and post its result back."""
+
+        def run() -> None:
+            try:
+                result = fn(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - reported, never lost
+                self._post("call", done or fn, exc)
+                return
+            if done is not None:
+                self._post("call", done, result)
+
+        threading.Thread(target=run, name=getattr(fn, "__name__", "worker"), daemon=True).start()
+
+    def _set_busy(self, key: str, busy: bool, widget=None, text: str = "", restore: str = "") -> None:
+        """Disable a button while its task runs and restore its label afterwards."""
+        if busy:
+            self._busy.add(key)
+            if widget is not None:
+                options: dict[str, str] = {"state": "disabled"}
+                if text:
+                    options["text"] = text
+                widget.configure(**options)
+        else:
+            self._busy.discard(key)
+            if widget is not None and widget.winfo_exists():
+                options = {"state": "normal"}
+                if restore:
+                    options["text"] = restore
+                widget.configure(**options)
+
+    def _update_target_hint(self) -> None:
+        if self.var_transport.get() == "Wifi":
+            hint = "IP shown in the WO Mic app, e.g. 192.168.1.42 (TCP 8125 / UDP 41925)"
+        else:
+            hint = "Bluetooth address of the phone, e.g. 1A:2B:3C:4D:5E:6F"
+        try:
+            self.var_target_hint.set(hint)
+        except tk.TclError:  # pragma: no cover - widget already gone
+            pass
+
+    def _on_transport_change(self) -> None:
+        self.var_transport.set(validation.transport_label(self.var_transport.get()))
+        self.var_target.set(
+            self.settings.wifi_host
+            if self.var_transport.get() == "Wifi"
+            else self.settings.bt_address
+        )
+        self._update_target_hint()
+
+    def _remember_target(self) -> None:
+        target = self.var_target.get().strip()
+        if self.var_transport.get() == "Wifi":
+            self.settings.wifi_host = target
+        else:
+            self.settings.bt_address = target
+        self.settings.transport = self.var_transport.get()
+        self.settings.push_recent_host(target)
+        self.combo_target.configure(values=self.settings.recent_hosts)
+
+    # ---------------------------------------------------------------- actions
+    def refresh_checks(self, *_args) -> None:
+        self.log("Scanning the system...", "muted")
+        self._worker(discovery.system_report, client_path=self.var_client.get() or None,
+                     done=self._on_report)
+
+    def _on_report(self, report: discovery.SystemReport) -> None:
+        self.report = report
+        self._render_checks(report)
+        self.settings.client_path = self.var_client.get()
+        found = discovery.find_client_binary(self.var_client.get() or None)
+        if found and not self.var_client.get():
+            self.var_client.set(str(found))
+            self.settings.client_path = str(found)
+        devices = audio.list_capture_devices()
+        choices = audio.device_choices(devices)
+        self.combo_device.configure(values=choices)
+        if self.var_device.get() not in choices:
+            self.var_device.set(choices[0])
+        self.btn_module.configure(
+            state="disabled" if discovery.loopback_loaded() else "normal"
+        )
+        for check in report.checks:
+            if check.level == discovery.LEVEL_FAIL:
+                self.log(f"{check.name}: {check.detail}", "error")
+                if check.hint:
+                    self.log(f"  -> {check.hint}", "muted")
+            elif check.level == discovery.LEVEL_WARN:
+                self.log(f"{check.name}: {check.detail}", "warn")
+        self.log(
+            "System check finished: "
+            + ("all good" if report.ok else f"{len(report.critical_failures)} blocking issue(s)"),
+            "good" if report.ok else "warn",
+        )
+
+    def _render_checks(self, report: discovery.SystemReport) -> None:
+        for widget in self._check_rows:
+            widget.destroy()
+        self._check_rows.clear()
+        icons = {discovery.LEVEL_OK: "\u2713", discovery.LEVEL_WARN: "!", discovery.LEVEL_FAIL: "\u2717"}
+        colours = {
+            discovery.LEVEL_OK: "#276749",
+            discovery.LEVEL_WARN: "#b7791f",
+            discovery.LEVEL_FAIL: "#c53030",
+        }
+        for check in report.checks:
+            row = ttk.Frame(self.checks_frame)
+            row.pack(fill="x", anchor="w", pady=1)
+            ttk.Label(
+                row, text=f"{icons[check.level]}", width=2,
+                foreground=colours[check.level], font=("TkDefaultFont", 10, "bold"),
+            ).pack(side="left", anchor="n")
+            text = ttk.Frame(row)
+            text.pack(side="left", fill="x", expand=True)
+            ttk.Label(text, text=check.name, font=("TkDefaultFont", 10, "bold")).pack(
+                side="left"
+            )
+            ttk.Label(text, text=f"  {check.detail}", foreground=colours[check.level]).pack(
+                side="left", anchor="w"
+            )
+            self._check_rows.append(row)
+            if check.hint and check.level != discovery.LEVEL_OK:
+                hint = ttk.Label(
+                    self.checks_frame, text=f"      {check.hint}", foreground="#718096",
+                    wraplength=390, justify="left",
+                )
+                hint.pack(fill="x", anchor="w")
+                self._check_rows.append(hint)
+
+    def browse_client(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select the WO Mic client (micclient-x86_64.AppImage)",
+            initialdir=str(Path(self.settings.client_path).parent if self.settings.client_path else Path.home()),
+            filetypes=[("AppImage", "*.AppImage"), ("All files", "*")],
+        )
+        if path:
+            self.var_client.set(path)
+            self.settings.client_path = path
+            self.refresh_checks()
+
+    def download_client(self) -> None:
+        if self._download_active:
+            return
+        default_dir = Path.home() / "Downloads"
+        directory = filedialog.askdirectory(
+            title="Where should the WO Mic client be saved?",
+            initialdir=str(default_dir if default_dir.is_dir() else Path.home()),
+        )
+        if not directory:
+            return
+        dest = Path(directory) / discovery.CLIENT_FILENAME
+        if dest.exists() and not messagebox.askyesno(
+            "Overwrite?", f"{dest} exists already. Download it again?"
+        ):
+            return
+        self._download_active = True
+        self.log(f"Downloading {discovery.CLIENT_FILENAME} from wolicheng.com ...", "muted")
+        self.set_status("Downloading", STATUS_CONNECTING)
+
+        def report(read: int, total: int) -> None:
+            if total:
+                self._post("status", f"Downloading {read * 100 // total}%", STATUS_CONNECTING)
+
+        def done(path: Path) -> None:
+            self._download_active = False
+            self.log(f"Saved {path} ({discovery.format_bytes(path.stat().st_size)})", "good")
+            self.var_client.set(str(path))
+            self.settings.client_path = str(path)
+            self.set_status("Idle", STATUS_IDLE)
+            self.refresh_checks()
+
+        self._worker(discovery.download_client, dest, progress=report, done=done)
+
+    def load_module(self) -> None:
+        self.log("Loading the snd-aloop kernel module (needs root)...", "muted")
+        self._worker(self._run_modprobe, done=self._on_module_loaded)
+
+    @staticmethod
+    def _run_modprobe() -> str:
+        """Try every non-interactive privilege helper, then report what happened."""
+        command = ["modprobe", discovery.LOOPBACK_MODULE]
+        attempts: list[str] = []
+        for helper in ("pkexec", "sudo", "doas"):
+            if not discovery.find_tool(helper):
+                continue
+            argv = [helper, *command]
+            if helper == "sudo":
+                argv = ["sudo", "-n", *command]  # never hang on a password prompt
+            code, out = discovery.run_quiet(argv, timeout=60)
+            attempts.append(f"{helper}: exit {code} {out}".strip())
+            if code == 0 and discovery.loopback_loaded():
+                return attempts[-1]
+        code, out = discovery.run_quiet(command, timeout=20)
+        attempts.append(f"modprobe: exit {code} {out}".strip())
+        if code == 0 and discovery.loopback_loaded():
+            return attempts[-1]
+        raise client.ClientError(
+            "could not load snd-aloop - run 'sudo modprobe snd-aloop' in a terminal "
+            "and click Re-run check. Attempts: " + "; ".join(attempts)
+        )
+
+    def _on_module_loaded(self, note: str) -> None:
+        self.log(f"snd-aloop: {note}", "good")
+        self.refresh_checks()
+
+    def check_phone(self) -> None:
+        transport = validation.transport_label(self.var_transport.get())
+        try:
+            target = validation.validate_endpoint(self.var_target.get(), transport)
+        except validation.ValidationError as exc:
+            messagebox.showerror("Invalid target", str(exc))
+            self.log(str(exc), "error")
+            return
+        if transport != validation.WIFI:
+            self.log("Bluetooth pairing is handled by the OS - use 'Connect' to test it.",
+                     "muted")
+            return
+        self.log(f"Probing {target}:{self.settings.control_port} ...", "muted")
+
+        def done(result: tuple[bool, str]) -> None:
+            ok, message = result
+            self.log(message, "good" if ok else "warn")
+            if not ok:
+                self.log(
+                    "Phone unreachable: check that the WO Mic app's Wi-Fi server is "
+                    "running, that phone and PC are on the same network, and that the "
+                    "firewall allows TCP 8125 + UDP 41925.",
+                    "muted",
+                )
+
+        self._worker(
+            discovery.probe_tcp, target, self.settings.control_port, done=done
+        )
+
+    def connect(self) -> None:
+        if self.instance and self.instance.is_running:
+            messagebox.showinfo(APP_NAME, "Already connected. Use Disconnect first.")
+            return
+        transport = validation.transport_label(self.var_transport.get())
+        try:
+            target = validation.validate_endpoint(self.var_target.get(), transport)
+        except validation.ValidationError as exc:
+            messagebox.showerror("Invalid target", str(exc))
+            self.log(str(exc), "error")
+            self.set_status("Error", STATUS_ERROR)
+            return
+
+        binary = discovery.find_client_binary(self.var_client.get() or None)
+        if binary is None:
+            self.log("WO Mic client not found. Use 'Download client' first.", "error")
+            self.set_status("Error", STATUS_ERROR)
+            return
+        self.var_client.set(str(binary))
+        self._remember_target()
+
+        self.set_status("Connecting", STATUS_CONNECTING)
+        self._set_busy("connect", True, self.btn_connect, "Connecting...")
+        self._worker(
+            client.WoMicClient,
+            binary,
+            transport,
+            target,
+            on_output=lambda line: self._post("log", line, "client"),
+            on_exit=self._on_client_exit,
+            extract_and_run=self.var_extract.get(),
+            done=self._start_instance,
+        )
+
+    def _start_instance(self, instance: client.WoMicClient) -> None:
+        self._set_busy("connect", False, self.btn_connect, restore="Connect")
+        # One client at a time: two instances fight over the loopback device.
+        stale = client.find_running_clients()
+        if stale and messagebox.askyesno(
+            APP_NAME,
+            "Another WO Mic client is already running:\n\n"
+            + "\n".join(str(entry) for entry in stale)
+            + "\n\nStop it and continue?",
+        ):
+            for note in client.terminate_pids([entry.pid for entry in stale]):
+                self.log(f"stopped other client: {note}", "warn")
+        elif stale:
+            self.log("Another client is running - leaving it alone, but both may misbehave.", "warn")
+
+        for note in instance.preflight():
+            self.log(note, "warn")
+        self.log(f"Starting: {instance.command_line()}", "muted")
+        try:
+            pid = instance.start()
+        except client.ClientError as exc:
+            self.log(str(exc), "error")
+            self.set_status("Error", STATUS_ERROR)
+            return
+        self.instance = instance
+        self.log(f"Client running with pid {pid}.", "good")
+        self.set_status("Connected 00:00", STATUS_CONNECTED)
+        self.btn_disconnect.configure(state="normal")
+        self._tick()
+        try:
+            self.settings.save()
+        except OSError as exc:  # pragma: no cover - disk trouble
+            self.log(f"could not save settings: {exc}", "warn")
+
+    def _on_client_exit(self, code: int | None) -> None:
+        self._post("log", f"Client exited with code {code}.", "warn" if code else "muted")
+        self._post("status", "Idle", STATUS_IDLE)
+        self._post("call", self._after_exit, None)
+
+    def _after_exit(self, _result) -> None:
+        self.btn_disconnect.configure(state="normal" if self.instance and self.instance.is_running else "disabled")
+        self._set_busy("connect", False, self.btn_connect, restore="Connect")
+
+    def _tick(self) -> None:
+        if not (self.instance and self.instance.is_running):
+            return
+        minutes, seconds = divmod(int(self.instance.uptime), 60)
+        self.set_status(f"Connected {minutes:02d}:{seconds:02d}", STATUS_CONNECTED)
+        self.root.after(self.TICK_MS, self._tick)
+
+    def disconnect(self) -> None:
+        if not (self.instance and self.instance.is_running):
+            self.log("Nothing to disconnect.", "muted")
+            self.btn_disconnect.configure(state="disabled")
+            return
+        self.set_status("Disconnecting", STATUS_CONNECTING)
+        self._worker(self.instance.stop, log=lambda line: self._post("log", line, "muted"),
+                     done=self._after_disconnect)
+
+    def _after_disconnect(self, note: str) -> None:
+        self.log(note, "good")
+        self.set_status("Idle", STATUS_IDLE)
+        self.btn_disconnect.configure(state="disabled")
+
+    # ------------------------------------------------------------ audio panel
+    def record_test(self) -> None:
+        device = self.var_device.get().strip()
+        if not device:
+            messagebox.showerror(APP_NAME, "Pick an ALSA device first.")
+            return
+        try:
+            seconds = max(1, min(60, int(self.var_seconds.get())))
+        except (tk.TclError, ValueError):
+            seconds = self.settings.record_seconds
+        out = self.settings.record_path / time.strftime("womic-%Y%m%d-%H%M%S.wav")
+        self.settings.record_seconds = seconds
+        self.var_seconds.set(seconds)
+        self.log(f"Recording {seconds}s from {device} ...", "muted")
+        self.set_status("Recording", STATUS_CONNECTING)
+        self._set_busy("record", True, self.btn_record, "Recording...")
+
+        def finished(result: tuple[bool, str, float], out: Path = out) -> None:
+            self._on_recorded(result, out)
+
+        self._worker(
+            audio.record_test, out, device, seconds=seconds, done=finished
+        )
+
+    def _on_recorded(self, result: tuple[bool, str, float], out: Path) -> None:
+        ok, message, rms = result
+        self._set_busy("record", False, self.btn_record, restore="Record test")
+        self.set_status("Idle", STATUS_IDLE)
+        self.log(message, "good" if ok and rms > 0.0005 else "warn")
+        if ok and out.exists():
+            self.last_recording = out
+            self.btn_play.configure(state="normal")
+            self.var_level.set(
+                f"{audio.level_bar(rms)}  {audio.dbfs(rms):7.1f} dBFS  "
+                f"{audio.describe_level(rms)}"
+            )
+        elif ok:
+            self.var_level.set("the recording vanished before it could be analysed")
+        else:
+            self.var_level.set(f"failed: {message}")
+
+    def play_test(self) -> None:
+        aplay = discovery.find_tool("aplay")
+        if not aplay:
+            self.log("aplay not found - install alsa-utils to play the recording.", "warn")
+            return
+        if not (self.last_recording and self.last_recording.exists()):
+            self.log("No recording to play yet.", "warn")
+            return
+        path = self.last_recording
+        self.log(f"Playing {path.name} ...", "muted")
+
+        def do_play() -> str:
+            try:
+                proc = subprocess.run(
+                    audio.play_command(path, binary=aplay),
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                    timeout=120, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise client.ClientError(f"aplay failed: {exc}") from exc
+            if proc.returncode != 0:
+                raise client.ClientError(f"aplay exited {proc.returncode}: {proc.stdout.strip()}")
+            return f"played {path.name}"
+
+        def played(note: str) -> None:
+            self.log(note, "good")
+
+        self._worker(do_play, done=played)
+
+    def open_recordings(self) -> None:
+        path = self.settings.record_path
+        path.mkdir(parents=True, exist_ok=True)
+        self._open_path(path, "recordings")
+
+    def open_config_dir(self) -> None:
+        self._open_path(config.config_dir(), "settings")
+
+    def _open_path(self, path: Path, what: str) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        opener = discovery.find_tool("xdg-open")
+        if opener and not os.environ.get("WOMIC_GUI_NO_OPEN"):
+
+            def opened(result: tuple[int, str]) -> None:
+                code, _out = result
+                self.log(
+                    f"opened {what}: {path}" if code == 0 else f"{what} folder: {path}",
+                    "muted",
+                )
+
+            self._worker(discovery.run_quiet, [opener, str(path)], timeout=10.0, done=opened)
+        else:
+            self.log(f"{what} folder: {path}", "muted")
+
+    # ------------------------------------------------------------------ misc
+    def copy_log(self) -> None:
+        text = self.log_widget.get("1.0", "end").strip()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.log("Log copied to the clipboard.", "muted")
+
+    def save_log(self) -> None:
+        path = filedialog.asksaveasfilename(
+            title="Save log", defaultextension=".log",
+            initialfile=time.strftime("womic-gui-%Y%m%d-%H%M%S.log"),
+        )
+        if not path:
+            return
+        Path(path).write_text(self.log_widget.get("1.0", "end"), encoding="utf-8")
+        self.log(f"Log saved to {path}", "good")
+
+    def clear_log(self) -> None:
+        self.log_widget.configure(state="normal")
+        self.log_widget.delete("1.0", "end")
+        self.log_widget.configure(state="disabled")
+
+    def about(self) -> None:
+        messagebox.showinfo(
+            f"About {APP_NAME}",
+            f"{APP_NAME} {__version__}\n\n"
+            "A desktop front-end for the WO Mic Linux client (AppImage).\n"
+            "It does not contain or modify the client: it starts it with the right\n"
+            "arguments, watches its output, prepares snd-aloop and verifies that the\n"
+            "virtual microphone is really carrying audio.\n\n"
+            f"WO Mic is by wolicheng.com - client docs:\n{discovery.DOCS_URL}\n\n"
+            "MIT licensed. Not affiliated with wolicheng.com.",
+        )
+
+    def on_close(self) -> None:
+        if self.instance and self.instance.is_running:
+            if not messagebox.askyesno(APP_NAME, "The client is still connected. Disconnect and quit?"):
+                return
+            note = self.instance.stop()
+            self.log(note, "muted")
+        self.settings.geometry = self.root.geometry()
+        self.settings.auto_scroll = self.var_autoscroll.get()
+        self.settings.extract_and_run = self.var_extract.get()
+        self.settings.audio_device = self.var_device.get()
+        self.settings.client_path = self.var_client.get()
+        self._remember_target()
+        try:
+            self.settings.save()
+        except OSError as exc:  # pragma: no cover - disk trouble
+            self.log(f"could not save settings: {exc}", "warn")
+        self.root.destroy()
+
+
+def run(settings: config.Settings | None = None) -> int:
+    """Open the window.  Returns a process exit code."""
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        print(
+            "Cannot open a window: "
+            f"{exc}\n"
+            "WoMic-gui needs a graphical session (DISPLAY/WAYLAND_DISPLAY).\n"
+            "Use 'python -m womic_gui --check' for the headless system report.",
+        )
+        return 2
+    WoMicGui(root, settings)
+    root.mainloop()
+    return 0

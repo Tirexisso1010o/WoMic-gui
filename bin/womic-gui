@@ -1,0 +1,19 @@
+#!/bin/sh
+# Launch WoMic-gui straight from a source checkout (no installation needed).
+#
+#   ./bin/womic-gui                 # open the window
+#   ./bin/womic-gui --check         # headless system report
+#   ./bin/womic-gui --connect Wifi 192.168.1.42
+#
+# Set PYTHON to pick a specific interpreter.
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+python=${PYTHON:-python3}
+
+command -v "$python" >/dev/null 2>&1 || {
+    echo "womic-gui: '$python' not found; install python3 (3.10+) or set PYTHON=..." >&2
+    exit 127
+}
+
+exec env PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" "$python" -m womic_gui "$@"
