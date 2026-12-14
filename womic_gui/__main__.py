@@ -16,7 +16,7 @@ import signal
 import sys
 import time
 
-from . import APP_NAME, __version__, audio, client, config, discovery, validation
+from . import APP_NAME, __version__, audio, client, config, discovery, sound, validation
 
 EXIT_OK = 0
 EXIT_PROBLEM = 1
@@ -63,7 +63,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     modes.add_argument(
         "--devices", action="store_true",
-        help="list ALSA capture devices and the loopback device names to try",
+        help="list ALSA capture devices, the loopback names and the sound-server sources",
+    )
+    modes.add_argument(
+        "--virtual-mic", action="store_true",
+        help="create the PipeWire/PulseAudio source that exposes the loopback "
+             "(module-alsa-source), then exit",
+    )
+    modes.add_argument(
+        "--remove-virtual-mic", action="store_true",
+        help="remove that source again and exit",
+    )
+    modes.add_argument(
+        "--device", metavar="ALSA_DEVICE",
+        help="with --virtual-mic: the loopback device to bridge "
+             f"(default: {audio.DOC_DEVICE})",
+    )
+    modes.add_argument(
+        "--no-default", action="store_true",
+        help="with --virtual-mic: do not make the new source the default input",
     )
     modes.add_argument(
         "--connect", nargs=2, metavar=("TRANSPORT", "TARGET"),
@@ -126,6 +144,95 @@ def cmd_devices(args: argparse.Namespace) -> int:
         "\nThe client writes into the loopback card and applications read it back; if a "
         "recording is silent, try the next device in this list."
     )
+
+    stack = sound.detect()
+    print(f"\nSound server: {stack.label}")
+    if stack.has_server and stack.pactl:
+        sources = sound.list_sources(stack.pactl, with_descriptions=True)
+        if sources:
+            print("Sources the server offers:")
+            for source in sources:
+                print(f"  {source.name:<44} {source.label}")
+        else:
+            print("  (the server reports no sources)")
+        if any(source.name == sound.SOURCE_NAME for source in sources):
+            print(f"  -> {sound.SOURCE_NAME} exists: the virtual mic is ready to use")
+        else:
+            print("  -> no virtual mic yet: python3 -m womic_gui --virtual-mic")
+    else:
+        print(
+            "  No PipeWire/PulseAudio: applications capture from the ALSA device "
+            "directly, no bridge needed."
+        )
+    return EXIT_OK
+
+
+def cmd_virtual_mic(args: argparse.Namespace) -> int:
+    """Bridge the ALSA loopback into PipeWire/PulseAudio as a normal source."""
+    stack = sound.detect()
+    if not stack.has_server:
+        print(f"{stack.label}", file=sys.stderr)
+        print(
+            "There is no PipeWire/PulseAudio server, so nothing needs bridging: "
+            "point your application at the ALSA loopback device directly.",
+            file=sys.stderr,
+        )
+        return EXIT_PROBLEM
+    if not stack.pactl:
+        print(
+            "error: pactl is not installed - install pulseaudio-utils (PulseAudio) or "
+            "pipewire-pulse (PipeWire).",
+            file=sys.stderr,
+        )
+        return EXIT_PROBLEM
+
+    device = args.device or config.Settings.load().audio_device or audio.DOC_DEVICE
+    existing = sound.find_source(sound.SOURCE_NAME, stack.pactl)
+    if existing is not None:
+        print(f"{sound.SOURCE_NAME} already exists ({existing.label}); nothing to do.")
+        return EXIT_OK
+
+    try:
+        module_id, command = sound.load_virtual_mic(device, stack.pactl)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_PROBLEM
+
+    print(f"$ {command}")
+    print(f"virtual mic created: module {module_id}, source '{sound.SOURCE_NAME}' "
+          f"({sound.SOURCE_DESCRIPTION})")
+    if not args.no_default:
+        try:
+            print(sound.set_default_source(sound.SOURCE_NAME, stack.pactl))
+        except RuntimeError as exc:
+            print(f"warning: {exc}", file=sys.stderr)
+    source = sound.find_source(sound.SOURCE_NAME, stack.pactl)
+    if source is None:
+        print(
+            "warning: the module loaded but no source appeared - check "
+            f"'pactl list short sources' and the ALSA device '{device}'.",
+            file=sys.stderr,
+        )
+        return EXIT_PROBLEM
+    print(f"ready: pick '{source.label}' as the microphone in your application.")
+    print(f"remove it with: python3 -m womic_gui --remove-virtual-mic")
+    return EXIT_OK
+
+
+def cmd_remove_virtual_mic(args: argparse.Namespace) -> int:
+    stack = sound.detect()
+    if not stack.pactl:
+        print("error: pactl is not installed", file=sys.stderr)
+        return EXIT_PROBLEM
+    module = sound.find_module_for_source(sound.SOURCE_NAME, stack.pactl)
+    if module is None:
+        print(f"nothing to remove: no module-alsa-source for {sound.SOURCE_NAME} is loaded.")
+        return EXIT_OK
+    try:
+        print(sound.unload_module(module.index, stack.pactl))
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_PROBLEM
     return EXIT_OK
 
 
@@ -201,6 +308,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check(args)
     if args.devices:
         return cmd_devices(args)
+    if args.virtual_mic:
+        return cmd_virtual_mic(args)
+    if args.remove_virtual_mic:
+        return cmd_remove_virtual_mic(args)
     if args.connect:
         return cmd_connect(args)
 

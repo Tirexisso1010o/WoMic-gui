@@ -169,6 +169,18 @@ def main(argv: list[str] | None = None) -> int:
     expect(bool(window._check_rows), "system check rows rendered")
     expect(not window.btn_connect.instate(["disabled"]), "Connect button enabled")
 
+    print("   sound server")
+    stack = window.stack
+    expect(stack is not None, "sound server detected")
+    label = window.var_server.get()
+    expect(bool(label) and label != "detecting...", f"server row reads {label!r}")
+    if stack is not None and stack.has_server:
+        expect(not window.btn_create_mic.instate(["disabled"]),
+               f"Create virtual mic enabled ({stack.kind})")
+    else:
+        expect(window.btn_create_mic.instate(["disabled"]),
+               "Create virtual mic disabled without a running server")
+
     window.connect()
     pump(root, max(args.settle, 2.5))
     log = window.log_widget.get("1.0", "end")

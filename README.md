@@ -31,10 +31,11 @@ is reported as silence instead of being assumed to work.
 | Does | Does not |
 |---|---|
 | Drives the official client with validated arguments (`-t`, `-s`, `-m`) | Reimplement the WO Mic protocol |
+| Bridges the loopback into PipeWire/PulseAudio as a normal microphone | Install or configure your sound server |
 | Finds, verifies, versions and can download `micclient-x86_64.AppImage` | Bundle or modify the client |
 | Reports `snd-aloop`, ALSA, FUSE and tool availability | Touch your audio configuration |
 | Streams the client log, explains known failures, connect/disconnect/uptime | Pair Bluetooth devices (the OS does that) |
-| Records a test sample and measures RMS/dBFS/peak | Support non-x86_64 machines (no official client) |
+| Records a test sample and measures RMS/dBFS/peak, ALSA or server source | Support non-x86_64 machines (no official client) |
 
 The client stays the source of truth for the audio; this project is the missing
 front-end.
@@ -50,6 +51,9 @@ front-end.
   <https://wolicheng.com/womic/wo_mic_linux.html> or with the button in the app
 * `snd-aloop` kernel module (usually in `linux-modules-extra` / `kmod`), and
   `alsa-utils` for `arecord`/`aplay`
+* On PipeWire or PulseAudio (i.e. most desktops): `pactl` (from `pipewire-pulse`
+  or `pulseaudio-utils`) and `parec` so the loopback can be exposed to
+  applications as a normal microphone — the GUI has a button for it
 * For Bluetooth transport: a paired phone (the address is in
   *Settings → About phone → Status*)
 
@@ -101,7 +105,9 @@ The GUI is the main thing, but the same checks work without a display:
 ```console
 $ python3 -m womic_gui --check              # pre-flight report (exit 1 if blocking)
 $ python3 -m womic_gui --check --json       # same, machine readable
-$ python3 -m womic_gui --devices            # ALSA capture devices + device strings to try
+$ python3 -m womic_gui --devices            # ALSA devices, loopback names, server sources
+$ python3 -m womic_gui --virtual-mic        # expose the loopback to PipeWire/PulseAudio
+$ python3 -m womic_gui --remove-virtual-mic # take it away again
 $ python3 -m womic_gui --connect Wifi 192.168.1.42   # run the client in the foreground
 $ python3 -m womic_gui --connect Wifi 192.168.1.42 --service-port 9000 --media-port 9001
 ```
@@ -155,6 +161,60 @@ Options
   sound.
 * Exit codes: `1` = usage, `2` = no loopback card, `255` = bad option/transport.
 
+## PipeWire and PulseAudio
+
+The client only writes into the ALSA `snd-aloop` card, and applications on a
+modern desktop never look at ALSA — they ask PipeWire or PulseAudio for a source.
+The bridge between the two is the `module-alsa-source` module, which **both**
+sound servers implement (pipewire-pulse ships it as a built-in), with the same
+options:
+
+```console
+$ pactl load-module module-alsa-source device=hw:CARD=Loopback,DEV=1,SUBDEV=0 \
+      source_name=womic_gui source_properties=device.description=WoMic-gui \
+      channels=1 rate=48000 format=s16le
+```
+
+That single command is what **Create virtual mic** runs (and what the CLI's
+`--virtual-mic` runs). Afterwards every application — Discord, Zoom, OBS, Chrome,
+Firefox — lists **“WoMic-gui”** as an ordinary microphone, and the app can make
+it the default input.
+
+| Your desktop | What WoMic-gui does | What you need |
+|---|---|---|
+| PipeWire (Fedora, Ubuntu 22.10+, Arch, …) | Detects `PipeWire (on …)` via `pactl info`, loads `module-alsa-source`, captures the test recording through `parec` | `pipewire-pulse` (usually already there) |
+| PulseAudio (Ubuntu ≤ 22.04, many distros) | Same call, same module | `pulseaudio-utils` |
+| Plain ALSA (no sound server) | Nothing to bridge: applications capture the loopback device directly | — |
+
+Both are detected automatically and shown in the **Sound server** row;
+**Remove** unloads the module again, and `--devices` prints the server, its
+sources and whether the virtual mic already exists.
+
+<details>
+<summary>Keeping the virtual microphone across reboots</summary>
+
+The module lives until the sound server restarts, so after a reboot (or a
+PipeWire restart) it is gone. To make it permanent, autostart the same command:
+
+```console
+$ mkdir -p ~/.config/autostart
+$ cat > ~/.config/autostart/womic-gui-mic.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=WoMic virtual microphone
+Exec=sh -c 'sleep 3; pactl load-module module-alsa-source device=hw:CARD=Loopback,DEV=1,SUBDEV=0 source_name=womic_gui source_properties=device.description=WoMic-gui channels=1 rate=48000 format=s16le'
+Terminal=false
+EOF
+```
+
+On PipeWire you can instead drop the same line into
+`~/.config/pipewire/pipewire-pulse.conf.d/womic.conf`; on PulseAudio, into
+`~/.config/pulse/default.pa` as `load-module module-alsa-source …`.
+Two details that bite: the description must not contain spaces (pactl splits its
+arguments on them, with no quoting), and the loopback device has to exist before
+the line runs (hence the `sleep 3`).
+</details>
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -165,6 +225,10 @@ Options
 | Client exits instantly, code 2 | `snd-aloop` not loaded | **Load snd-aloop**, then Connect again |
 | Client exits instantly with `libfuse.so.2` error | AppImage cannot self-mount | Tick **Extract & run**, or install `libfuse2` |
 | Client connects, but apps record silence | Wrong loopback device, or muted card | **Record test** to find the device that carries audio; `amixer -c Loopback sset all unmute` |
+| Apps do not list any microphone | PipeWire/PulseAudio do not see the raw loopback | Click **Create virtual mic** (or `--virtual-mic`); the source appears as “WoMic-gui” |
+| “No PipeWire/PulseAudio server” | Plain ALSA desktop, or the server is not running | Nothing to bridge — point the app at the ALSA loopback, or start your sound server |
+| `pactl` not found | Client tools missing | Install `pulseaudio-utils` (PulseAudio) or `pipewire-pulse` (PipeWire) |
+| Virtual mic disappears after a reboot | The module lives only as long as the server | Autostart the `pactl load-module …` line (see *PipeWire and PulseAudio*) |
 | Level meter says "spiky, near-silent" | Right device, but uninitialised output | Try the next device in the list |
 | `Check phone` fails | Phone server not started, other network, firewall | Start the Wi-Fi server in the app; allow TCP 8125 + UDP 41925 |
 | "Another WO Mic client is already running" | An earlier instance survived | Let the dialog stop it, or `pkill -INT micclient` |
@@ -178,7 +242,7 @@ rather than hardcoding one.
 ## Testing
 
 ```console
-$ python3 -m unittest discover -s tests -t .     # 116 unit tests, ~1.5 s
+$ python3 -m unittest discover -s tests -t .     # 155 unit tests, ~9 s
 ```
 
 The suite covers what breaks silently: address/MAC/port parsing, atomic settings
@@ -212,9 +276,25 @@ your settings are never touched and it can never block.
 
 | Python / Tk | Unit tests | CLI (`--check`, `--connect`) | Window (real client + real `arecord`) |
 |---|---|---|---|
-| 3.14 / Tk 9.0 | 118 pass | yes | **yes** — full smoke test, 19 checks |
-| 3.13 / no tkinter | 118 pass (9 skipped) | yes | n/a — CLI reports the missing package |
-| 3.10 / Tk 8.6 | 118 pass | yes | **not verifiable in the CI sandbox**: that standalone interpreter bundles its own Tk 8.6, which aborts in libxcb when the *first widget* is created (`tk.Label` alone reproduces it; identical code on Tk 9.0 is fine). A distro `python3-tk` links the system Tk and does not have that problem |
+| 3.14 / Tk 9.0 | 155 pass | yes | **yes** — full smoke test, 24 checks |
+| 3.13 / no tkinter | 155 pass (9 skipped) | yes | n/a — CLI reports the missing package |
+| 3.10 / Tk 8.6 | 155 pass | yes | **not verifiable in the CI sandbox**: that standalone interpreter bundles its own Tk 8.6, which aborts in libxcb when the *first widget* is created (`tk.Label` alone reproduces it; identical code on Tk 9.0 is fine). A distro `python3-tk` links the system Tk and does not have that problem |
+
+The sound-server work was verified against **real servers**, not mocks: a
+userspace **PulseAudio 17.0** (virtual mic created as module 6, source `womic_gui`
+with description `WoMic-gui`, then a real 3 s capture of a 440 Hz tone measured at
+RMS 0.2589 / peak 0.37 — exactly the theoretical values for that amplitude) and a
+**PipeWire 1.4.2** with `pipewire-pulse` (detected as `PipeWire 1.4.2` from the
+`PulseAudio (on PipeWire 1.4.2)` banner, module created and unloaded, source
+advertised as an ordinary `PipeWire` source). Audio *flowing through* a PipeWire
+source could not be tested in that sandbox because it has no session manager to
+link streams to devices; the identical capture path is covered by the PulseAudio
+run.
+
+One bug that only a real server could find: `pactl` splits module arguments on
+spaces and has no quoting syntax, so `device.description=WoMic-gui (phone
+microphone)` makes `module-alsa-source` fail with "Failed to parse module
+arguments". The description is space-free for that reason.
 
 That last row is why the troubleshooting table warns about pyenv-style interpreters, and
 why the CI workflow runs 3.10 in a real `xvfb-run` job where the distro `python3-tk` is
@@ -240,11 +320,12 @@ womic_gui/
   validation.py   IPv4 / Bluetooth / port parsing with actionable errors
   config.py       XDG settings file, written atomically, corruption-tolerant
   discovery.py    client lookup, download + version probe, /proc/asound, system report
-  audio.py        ALSA device discovery, arecord/aplay commands, RMS/dBFS/peak analysis
+  sound.py        PipeWire/PulseAudio: detection, module-alsa-source, sources, parec
+  audio.py        ALSA device discovery, arecord/parec/aplay, RMS/dBFS/peak analysis
   client.py       process manager: validated argv, streamed log, /proc scan, signals,
                   known-message diagnosis
   app.py          the Tkinter window (Tk touched from the main thread only)
-  __main__.py     CLI: --check, --devices, --connect, GUI by default
+  __main__.py     CLI: --check, --devices, --virtual-mic, --connect, GUI by default
 bin/womic-gui     run from a checkout     install.sh   per-user install
 scripts/gui_smoke.py  headless GUI smoke test (and screenshots)
 ```

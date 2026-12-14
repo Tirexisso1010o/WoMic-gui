@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import array
 import math
+import os
+import sys
 import tempfile
 import unittest
 import wave
@@ -160,6 +162,72 @@ class LevelTests(unittest.TestCase):
     def test_level_bar_width_is_stable(self):
         for value in (0.0, 0.5, 1.0, 2.0):
             self.assertEqual(len(audio.level_bar(value, 10)), 12)
+
+
+class SourceRecordTests(unittest.TestCase):
+    """record_test(source=...) captures through parec, like a real application."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        # A fake parec: writes one second of a steady signal to stdout and then
+        # keeps running, exactly like the real one (it records until killed).
+        (bindir / "parec").write_text(
+            f"""#!{sys.executable}
+import struct, sys, time
+rate = next(int(a.split("=", 1)[1]) for a in sys.argv[1:] if a.startswith("--rate="))
+samples = [10000] * rate
+sys.stdout.buffer.write(struct.pack("<%dh" % len(samples), *samples))
+sys.stdout.buffer.flush()
+try:
+    while True:
+        time.sleep(0.05)
+except KeyboardInterrupt:
+    pass
+""",
+            encoding="utf-8",
+        )
+        (bindir / "parec").chmod(0o755)
+        patcher = mock.patch.dict(
+            os.environ, {"PATH": f"{bindir}:{os.environ.get('PATH', '')}"}
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_records_and_analyses_the_source(self):
+        ok, message, rms = audio.record_test(
+            self.root / "sample.wav", "ignored", seconds=1, source="womic_gui"
+        )
+        self.assertTrue(ok, message)
+        self.assertIn("womic_gui", message)
+        self.assertIn("dBFS", message)
+        self.assertAlmostEqual(rms, 10000 / 32768, places=3)
+        self.assertTrue(list(self.root.glob("*.raw")), "parec should write a raw file")
+
+    def test_missing_parec_is_a_message_not_a_crash(self):
+        with mock.patch("womic_gui.sound.find_tool", return_value=None):
+            ok, message, rms = audio.record_test(
+                self.root / "x.wav", "ignored", seconds=1, source="womic_gui"
+            )
+        self.assertFalse(ok)
+        self.assertIn("parec", message)
+        self.assertEqual(rms, 0.0)
+
+    def test_empty_capture_is_reported(self):
+        bindir = Path(os.environ["PATH"].split(os.pathsep)[0])
+        (bindir / "parec").write_text(
+            f"#!{sys.executable}\nimport time\nwhile True: time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        (bindir / "parec").chmod(0o755)
+        ok, message, _rms = audio.record_test(
+            self.root / "empty.wav", "ignored", seconds=1, source="womic_gui"
+        )
+        self.assertFalse(ok)
+        self.assertIn("produced no audio", message)
 
 
 if __name__ == "__main__":  # pragma: no cover

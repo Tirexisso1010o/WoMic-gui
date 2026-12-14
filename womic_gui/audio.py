@@ -16,15 +16,19 @@ import os
 import re
 import subprocess
 import sys
+import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from . import discovery
+from . import discovery, sound
 
 #: Device string from the official WO Mic Linux instructions.
 DOC_DEVICE = "hw:CARD=Loopback,DEV=1,SUBDEV=0"
+
+#: How long to wait for a capturing stream to deliver its first sample.
+STREAM_START_TIMEOUT = 5.0
 
 #: Fallbacks people commonly need; the loopback card is full duplex and the
 #: subdevice pairing differs between kernel versions.
@@ -149,19 +153,26 @@ def unmute_command(card: str = "Loopback", binary: str = "amixer") -> list[str]:
 
 
 # ------------------------------------------------------------------ analysis
-def rms_of_pcm16(data: bytes) -> float:
-    """Root-mean-square amplitude of 16-bit little-endian PCM, in 0.0-1.0."""
+def rms_peak_of_pcm16(data: bytes) -> tuple[float, float]:
+    """Return ``(rms, peak)`` in 0..1 for raw 16-bit little-endian PCM."""
     usable = len(data) - (len(data) % 2)
     if usable <= 0:
-        return 0.0
+        return 0.0, 0.0
     samples = array.array("h")
     samples.frombytes(data[:usable])
     if sys.byteorder != "little":  # pragma: no cover - exotic hosts only
         samples.byteswap()
     if not samples:
-        return 0.0
+        return 0.0, 0.0
     total = sum(sample * sample for sample in samples)
-    return math.sqrt(total / len(samples)) / 32768.0
+    rms = math.sqrt(total / len(samples)) / 32768.0
+    peak = max(abs(sample) for sample in samples) / 32768.0
+    return rms, peak
+
+
+def rms_of_pcm16(data: bytes) -> float:
+    """Root-mean-square amplitude of 16-bit little-endian PCM, in 0.0-1.0."""
+    return rms_peak_of_pcm16(data)[0]
 
 
 def dbfs(rms: float) -> float:
@@ -178,15 +189,7 @@ def wav_rms(path: str | os.PathLike) -> tuple[float, float]:
         width = handle.getsampwidth()
     if width != 2:
         raise ValueError(f"expected 16-bit PCM, got {width * 8}-bit")
-    rms = rms_of_pcm16(frames)
-    peak = 0.0
-    if frames:
-        su = len(frames) - (len(frames) % 2)
-        samples = array.array("h")
-        samples.frombytes(frames[:su])
-        if samples:
-            peak = max(abs(s) for s in samples) / 32768.0
-    return rms, peak
+    return rms_peak_of_pcm16(frames)
 
 
 def level_bar(value: float, width: int = 28) -> str:
@@ -227,12 +230,20 @@ def record_test(
     *,
     seconds: int = 3,
     rate: int = 48000,
+    source: str | None = None,
 ) -> tuple[bool, str, float]:
     """Record a short sample and measure it.
 
-    Returns ``(ok, message, rms)``.  Never raises: a missing ``arecord`` or a
-    busy device is reported as a message the GUI can display verbatim.
+    With ``source`` set the recording goes through the sound server (PipeWire or
+    PulseAudio) using ``parec``, which is what a normal application hears; the
+    ALSA device is then irrelevant.  Without it the ALSA loopback is captured
+    directly with ``arecord``.
+
+    Returns ``(ok, message, rms)``.  Never raises: a missing tool or a busy
+    device is reported as a message the GUI can display verbatim.
     """
+    if source:
+        return _record_from_source(out_path, source, seconds=seconds, rate=rate)
     arecord = discovery.find_tool("arecord")
     if not arecord:
         return False, "arecord not found - install alsa-utils to run the audio test.", 0.0
@@ -259,5 +270,71 @@ def record_test(
     message = (
         f"{out_path.name}: {describe_level(rms, peak)} "
         f"(RMS {rms:.4f} / {dbfs(rms):.1f} dBFS, peak {peak:.2f})"
+    )
+    return True, message, rms
+
+
+def _record_from_source(
+    out_path: str | os.PathLike,
+    source: str,
+    *,
+    seconds: int,
+    rate: int,
+) -> tuple[bool, str, float]:
+    """Capture from a PipeWire/PulseAudio source with ``parec``."""
+    parec = sound.find_tool("parec")
+    if not parec:
+        return (
+            False,
+            "parec not found - install pulseaudio-utils (or pipewire-bin) to record "
+            f"from '{source}'.",
+            0.0,
+        )
+    out_path = Path(out_path).with_suffix(".raw")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    argv = sound.parec_command(source, rate=rate, parec=parec)
+    stderr = b""
+    try:
+        with open(out_path, "wb") as sink:
+            proc = subprocess.Popen(argv, stdout=sink, stderr=subprocess.PIPE)
+            try:
+                # Connecting and negotiating the stream can take a moment; time
+                # the recording from the first sample, not from process start.
+                startup_deadline = time.monotonic() + STREAM_START_TIMEOUT
+                while time.monotonic() < startup_deadline:
+                    if out_path.stat().st_size > 0 or proc.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if proc.poll() is None:
+                    time.sleep(seconds)
+                proc.terminate()  # parec records until told to stop
+                try:
+                    _out, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - stubborn
+                    proc.kill()
+                    _out, stderr = proc.communicate()
+            except BaseException:
+                proc.kill()
+                raise
+    except OSError as exc:
+        return False, f"could not record from '{source}': {exc}", 0.0
+    err_text = (stderr or b"").decode(errors="replace").strip()
+    if proc.returncode not in (0, -15) and err_text:
+        return False, f"parec exited {proc.returncode}: {err_text}", 0.0
+    try:
+        data = out_path.read_bytes()
+    except OSError as exc:
+        return False, f"could not read {out_path.name}: {exc}", 0.0
+    if not data:
+        return (
+            False,
+            f"'{source}' produced no audio - is the source connected and unmuted?",
+            0.0,
+        )
+    rms, peak = rms_peak_of_pcm16(data)
+    message = (
+        f"{source}: {describe_level(rms, peak)} "
+        f"(RMS {rms:.4f} / {dbfs(rms):.1f} dBFS, peak {peak:.2f}, "
+        f"{len(data) // (2 * rate):.0f}s)"
     )
     return True, message, rms

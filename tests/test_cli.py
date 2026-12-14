@@ -12,7 +12,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from womic_gui import __main__ as cli
+from womic_gui import sound
 
 
 def run_cli(argv: list[str]) -> tuple[int, str, str]:
@@ -64,6 +67,79 @@ class DevicesModeTests(unittest.TestCase):
         self.assertEqual(code, cli.EXIT_OK)
         self.assertIn("hw:CARD=Loopback,DEV=1,SUBDEV=0", out)
         self.assertIn("official WO Mic instructions", out)
+        self.assertIn("Sound server:", out)
+
+
+class VirtualMicTests(unittest.TestCase):
+    """--virtual-mic / --remove-virtual-mic, with the server mocked out."""
+
+    def test_no_sound_server_means_nothing_to_bridge(self):
+        stack = sound.Stack(kind=sound.ALSA_ONLY, pactl=None)
+        with mock.patch.object(cli.sound, "detect", return_value=stack):
+            code, _out, err = run_cli(["--virtual-mic"])
+        self.assertEqual(code, cli.EXIT_PROBLEM)
+        self.assertIn("nothing needs bridging", err)
+
+    def test_missing_pactl_is_explained(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl=None)
+        with mock.patch.object(cli.sound, "detect", return_value=stack):
+            code, _out, err = run_cli(["--virtual-mic"])
+        self.assertEqual(code, cli.EXIT_PROBLEM)
+        self.assertIn("pipewire-pulse", err)
+
+    def test_existing_source_is_a_no_op(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl="/usr/bin/pactl")
+        source = sound.Source("7", "womic_gui", "module-alsa-source.c", "s16le 1ch", "RUNNING",
+                              "WoMic-gui")
+        with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_source", return_value=source):
+            code, out, _err = run_cli(["--virtual-mic"])
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertIn("already exists", out)
+
+    def test_creation_flow_reports_the_module_and_source(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl="/usr/bin/pactl")
+        source = sound.Source("7", "womic_gui", "module-alsa-source.c", "s16le 1ch", "RUNNING",
+                              "WoMic-gui")
+        with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_source", side_effect=[None, source]), \
+                mock.patch.object(cli.sound, "load_virtual_mic",
+                                  return_value=(42, "pactl load-module module-alsa-source device=hw:1,0")), \
+                mock.patch.object(cli.sound, "set_default_source", return_value="womic_gui is now the default input"):
+            code, out, err = run_cli(["--virtual-mic", "--device", "hw:CARD=Loopback,DEV=1,SUBDEV=0"])
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertIn("virtual mic created", out)
+        self.assertIn("module 42", out)
+        self.assertIn("default input", out)
+        self.assertIn("WoMic-gui", out)
+
+    def test_creation_failure_is_reported(self):
+        stack = sound.Stack(kind=sound.PULSEAUDIO, version="16.1", pactl="/usr/bin/pactl")
+        with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_source", return_value=None), \
+                mock.patch.object(cli.sound, "load_virtual_mic",
+                                  side_effect=RuntimeError("Module initialization failed")):
+            code, _out, err = run_cli(["--virtual-mic"])
+        self.assertEqual(code, cli.EXIT_PROBLEM)
+        self.assertIn("Module initialization failed", err)
+
+    def test_remove_flow(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl="/usr/bin/pactl")
+        module = sound.Module("7", "module-alsa-source", "source_name=womic_gui")
+        with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_module_for_source", return_value=module), \
+                mock.patch.object(cli.sound, "unload_module", return_value="unloaded module 7"):
+            code, out, _err = run_cli(["--remove-virtual-mic"])
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertIn("unloaded module 7", out)
+
+    def test_remove_without_a_module(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl="/usr/bin/pactl")
+        with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_module_for_source", return_value=None):
+            code, out, _err = run_cli(["--remove-virtual-mic"])
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertIn("nothing to remove", out)
 
 
 class ConnectModeTests(unittest.TestCase):

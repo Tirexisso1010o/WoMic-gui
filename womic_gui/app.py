@@ -27,7 +27,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import APP_NAME, __version__, audio, client, config, discovery, validation
+from . import APP_NAME, __version__, audio, client, config, discovery, sound, validation
 
 STATUS_IDLE = "idle"
 STATUS_CONNECTING = "connecting"
@@ -113,6 +113,9 @@ class WoMicGui:
         self._download_active = False
         self._seen_noise: set[str] = set()
         self._seen_hints: set[str] = set()
+        self.stack: sound.Stack | None = None
+        self.virtual_source: sound.Source | None = None
+        self._source_state = ""
 
         root.title(f"{APP_NAME} {__version__} - WO Mic for Linux")
         root.minsize(940, 620)
@@ -147,6 +150,9 @@ class WoMicGui:
         self.var_target_hint = tk.StringVar(value="")
         self.var_service_port = tk.StringVar(value=str(s.control_port))
         self.var_media_port = tk.StringVar(value=str(s.media_port))
+        self.var_server = tk.StringVar(value="detecting...")
+        self.var_set_default = tk.BooleanVar(value=s.set_default_source)
+        self.var_use_source = tk.BooleanVar(value=s.use_virtual_source)
 
     # ------------------------------------------------------------------- menu
     def _build_menu(self) -> None:
@@ -369,19 +375,39 @@ class WoMicGui:
         frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         frame.columnconfigure(1, weight=1)
 
-        ttk.Label(frame, text="ALSA device:").grid(row=0, column=0, sticky="w")
+        server_row = ttk.Frame(frame)
+        server_row.grid(row=0, column=0, columnspan=5, sticky="ew")
+        ttk.Label(server_row, text="Sound server:").pack(side="left")
+        ttk.Label(server_row, textvariable=self.var_server, foreground="#2d3748").pack(
+            side="left", padx=(6, 0)
+        )
+        self.btn_create_mic = ttk.Button(
+            server_row, text="Create virtual mic", command=self.create_virtual_mic,
+            state="disabled",
+        )
+        self.btn_create_mic.pack(side="right")
+        self.btn_remove_mic = ttk.Button(
+            server_row, text="Remove", command=self.remove_virtual_mic, state="disabled",
+            width=9,
+        )
+        self.btn_remove_mic.pack(side="right", padx=(6, 0))
+        ttk.Checkbutton(
+            server_row, text="make it the default input", variable=self.var_set_default
+        ).pack(side="right", padx=(0, 10))
+
+        ttk.Label(frame, text="ALSA device:").grid(row=1, column=0, sticky="w", pady=(8, 0))
         self.combo_device = ttk.Combobox(
             frame, textvariable=self.var_device, values=audio.device_choices([])
         )
-        self.combo_device.grid(row=0, column=1, sticky="ew", padx=(6, 12))
+        self.combo_device.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=(8, 0))
 
-        ttk.Label(frame, text="Seconds:").grid(row=0, column=2, sticky="w")
+        ttk.Label(frame, text="Seconds:").grid(row=1, column=2, sticky="w", pady=(8, 0))
         ttk.Spinbox(frame, from_=1, to=60, textvariable=self.var_seconds, width=5).grid(
-            row=0, column=3, sticky="w", padx=(6, 12)
+            row=1, column=3, sticky="w", padx=(6, 12), pady=(8, 0)
         )
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=0, column=4, sticky="e")
+        buttons.grid(row=1, column=4, sticky="e", pady=(8, 0))
         self.btn_record = ttk.Button(buttons, text="Record test", command=self.record_test)
         self.btn_record.pack(side="left")
         self.btn_play = ttk.Button(
@@ -392,10 +418,115 @@ class WoMicGui:
             side="left", padx=(6, 0)
         )
 
+        ttk.Checkbutton(
+            frame,
+            text="Record from the virtual source (what applications actually hear)",
+            variable=self.var_use_source,
+        ).grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
         ttk.Label(
             frame, textvariable=self.var_level, font="TkFixedFont", justify="left",
             wraplength=980,
-        ).grid(row=1, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        ).grid(row=3, column=0, columnspan=5, sticky="w", pady=(8, 0))
+
+    # ------------------------------------------------------- sound-server glue
+    def _refresh_sound(self, stack: sound.Stack | None = None) -> None:
+        """Update the sound-server row and whether our virtual mic exists."""
+        self.stack = stack or sound.detect()
+        self.var_server.set(self.stack.label)
+        can_bridge = self.stack.has_server and bool(self.stack.pactl)
+        self.btn_create_mic.configure(state="normal" if can_bridge else "disabled")
+
+        source = None
+        if can_bridge:
+            try:
+                source = sound.find_source(sound.SOURCE_NAME, self.stack.pactl)
+            except Exception:  # noqa: BLE001 - a vanished server must not crash the UI
+                source = None
+        self.virtual_source = source
+
+        state = "present" if source else "absent"
+        if state != self._source_state:
+            if source:
+                self.log(
+                    f"virtual mic ready: {source.name} ({source.label}) - select it as the "
+                    "microphone in the app you want to use",
+                    "good",
+                )
+                self.btn_remove_mic.configure(state="normal")
+                self.var_use_source.set(True)
+            else:
+                self.btn_remove_mic.configure(state="disabled")
+                if self.stack.kind == sound.ALSA_ONLY:
+                    self.log(
+                        "No PipeWire/PulseAudio server: applications use the ALSA "
+                        "loopback device directly, no bridge needed.",
+                        "muted",
+                    )
+            self._source_state = state
+        elif not source:
+            self.btn_remove_mic.configure(state="disabled")
+
+    def create_virtual_mic(self) -> None:
+        """Bridge the ALSA loopback into PipeWire/PulseAudio as a real source."""
+        device = self.var_device.get().strip()
+        if not device:
+            messagebox.showerror(APP_NAME, "Pick an ALSA device first (the loopback).")
+            return
+        if not (self.stack and self.stack.has_server and self.stack.pactl):
+            messagebox.showinfo(
+                APP_NAME,
+                "No PipeWire/PulseAudio server is running, so there is nothing to "
+                "bridge: applications can capture from the ALSA device directly.",
+            )
+            return
+        pactl = self.stack.pactl
+        set_default = self.var_set_default.get()
+        self._set_busy("mic", True, self.btn_create_mic, "Creating...")
+
+        def work() -> tuple[int, str, str | None]:
+            module_id, command = sound.load_virtual_mic(device, pactl)
+            note = None
+            if set_default:
+                try:
+                    note = sound.set_default_source(sound.SOURCE_NAME, pactl)
+                except RuntimeError as exc:
+                    note = f"could not set the default input: {exc}"
+            return module_id, command, note
+
+        def done(result: tuple[int, str, str | None]) -> None:
+            module_id, command, note = result
+            self._set_busy("mic", False, self.btn_create_mic, restore="Create virtual mic")
+            self.log(f"$ {command}", "muted")
+            self.log(
+                f"virtual mic created (module {module_id}); it now appears as "
+                f"'{sound.SOURCE_DESCRIPTION}' in every application.",
+                "good",
+            )
+            if note:
+                self.log(note, "muted")
+            self._refresh_sound()
+
+        self._worker(work, done=done)
+
+    def remove_virtual_mic(self) -> None:
+        if not (self.stack and self.stack.pactl):
+            return
+        pactl = self.stack.pactl
+
+        def work() -> str:
+            module = sound.find_module_for_source(sound.SOURCE_NAME, pactl)
+            if module is None:
+                raise client.ClientError(
+                    "no module-alsa-source for womic_gui is loaded any more"
+                )
+            return sound.unload_module(module.index, pactl)
+
+        def done(note: str) -> None:
+            self.log(note, "good")
+            self._refresh_sound()
+
+        self._worker(work, done=done)
 
     # ------------------------------------------------------------------ utils
     def log(self, text: str, tag: str = "info") -> None:
@@ -550,10 +681,17 @@ class WoMicGui:
     # ---------------------------------------------------------------- actions
     def refresh_checks(self, *_args) -> None:
         self.log("Scanning the system...", "muted")
-        self._worker(discovery.system_report, client_path=self.var_client.get() or None,
-                     done=self._on_report)
+        # Read the widget here: Tk must only be touched from the main thread,
+        # and this closure runs in a worker.
+        client_path = self.var_client.get() or None
 
-    def _on_report(self, report: discovery.SystemReport) -> None:
+        def probe():
+            return discovery.system_report(client_path=client_path), sound.detect()
+
+        self._worker(probe, done=self._on_report)
+
+    def _on_report(self, payload) -> None:
+        report, stack = payload
         self.report = report
         self._render_checks(report)
         self.settings.client_path = self.var_client.get()
@@ -586,6 +724,7 @@ class WoMicGui:
             + ("all good" if report.ok else f"{len(report.critical_failures)} blocking issue(s)"),
             "good" if report.ok else "warn",
         )
+        self._refresh_sound(stack)
 
     def _render_checks(self, report: discovery.SystemReport) -> None:
         for widget in self._check_rows:
@@ -876,7 +1015,13 @@ class WoMicGui:
         out = self.settings.record_path / time.strftime("womic-%Y%m%d-%H%M%S.wav")
         self.settings.record_seconds = seconds
         self.var_seconds.set(seconds)
-        self.log(f"Recording {seconds}s from {device} ...", "muted")
+        source = None
+        if self.var_use_source.get() and self.virtual_source is not None:
+            source = self.virtual_source.name
+        if source:
+            self.log(f"Recording {seconds}s from the {source} source ...", "muted")
+        else:
+            self.log(f"Recording {seconds}s from {device} ...", "muted")
         self.set_status("Recording", STATUS_CONNECTING)
         self._set_busy("record", True, self.btn_record, "Recording...")
 
@@ -884,7 +1029,7 @@ class WoMicGui:
             self._on_recorded(result, out)
 
         self._worker(
-            audio.record_test, out, device, seconds=seconds, done=finished
+            audio.record_test, out, device, seconds=seconds, source=source, done=finished
         )
 
     def _on_recorded(self, result: tuple[bool, str, float], out: Path) -> None:
@@ -1005,6 +1150,8 @@ class WoMicGui:
         self.settings.geometry = self.root.geometry()
         self.settings.auto_scroll = self.var_autoscroll.get()
         self.settings.extract_and_run = self.var_extract.get()
+        self.settings.set_default_source = self.var_set_default.get()
+        self.settings.use_virtual_source = self.var_use_source.get()
         self.settings.audio_device = self.var_device.get()
         self.settings.client_path = self.var_client.get()
         for var, field, label in (

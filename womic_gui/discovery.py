@@ -18,6 +18,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import sound
+
 #: Official (legacy, x86_64-only) WO Mic Linux client.
 CLIENT_FILENAME = "micclient-x86_64.AppImage"
 DOWNLOAD_URL = "https://wolicheng.com/womic/softwares/micclient-x86_64.AppImage"
@@ -487,9 +489,48 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
                 )
             )
 
-    # 3. Tools the audio panel shells out to.
+    # 3. The sound server the desktop actually uses (PipeWire / PulseAudio),
+    #    which is what decides whether the loopback needs bridging.
+    stack = sound.detect()
+    if stack.has_server:
+        report.add(Check("Audio server", True, stack.label))
+    else:
+        report.add(
+            Check(
+                "Audio server",
+                False,
+                stack.label,
+                "With PipeWire/PulseAudio the loopback is not visible to apps until "
+                "it is bridged with module-alsa-source (the GUI's 'Create virtual "
+                "mic' button). Plain ALSA works without the bridge.",
+                LEVEL_WARN,
+            )
+        )
+    report.add(
+        Check(
+            "pactl",
+            bool(stack.pactl),
+            stack.pactl or "pactl not found (pulseaudio-utils / pipewire-pulse)",
+            "Needed to create and remove the virtual microphone source."
+            if not stack.pactl
+            else "",
+            LEVEL_OK if stack.pactl else LEVEL_WARN,
+        )
+    )
+    if stack.has_server and not stack.parec:
+        report.add(
+            Check(
+                "parec",
+                False,
+                "parec not found - the audio test cannot record from the virtual source",
+                "Install pulseaudio-utils (or pipewire-bin) for the recording test.",
+                LEVEL_WARN,
+            )
+        )
+
+    # 4. Tools the audio panel shells out to.
     for tool, why, level in (
-        ("arecord", "needed to record/verify the virtual microphone", LEVEL_WARN),
+        ("arecord", "needed to record/verify the ALSA loopback", LEVEL_WARN),
         ("aplay", "needed for the playback test button", LEVEL_WARN),
     ):
         found = find_tool(tool)

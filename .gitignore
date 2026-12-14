@@ -15,3 +15,7 @@ micclient-*.AppImage
 *.wav
 logs/
 .screenshots/
+
+# Core dumps (a crashing Tk leaves hundreds of MB behind)
+core
+core.*
