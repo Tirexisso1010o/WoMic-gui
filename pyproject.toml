@@ -36,3 +36,7 @@ womic-gui = "womic_gui.__main__:main"
 
 [tool.setuptools]
 packages = ["womic_gui"]
+
+[tool.setuptools.package-data]
+# The ALSA redirection shim is compiled from source on the user's machine.
+womic_gui = ["alsa_redirect.c", "alsa_redirect.map"]

@@ -67,12 +67,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     modes.add_argument(
         "--virtual-mic", action="store_true",
-        help="create the PipeWire/PulseAudio source that exposes the loopback "
-             "(module-alsa-source), then exit",
+        help="create the microphone (PipeWire/PulseAudio sink, or the loopback "
+             "bridge with --no-native), then exit",
     )
     modes.add_argument(
         "--remove-virtual-mic", action="store_true",
-        help="remove that source again and exit",
+        help="remove that microphone again and exit",
+    )
+    modes.add_argument(
+        "--native", action="store_true",
+        help="use the native path: the client is fed straight into PipeWire/"
+             "PulseAudio, no snd-aloop kernel module (default when it can work)",
+    )
+    modes.add_argument(
+        "--no-native", action="store_true",
+        help="use the snd-aloop card and bridge it into the sound server instead",
     )
     modes.add_argument(
         "--device", metavar="ALSA_DEVICE",
@@ -147,6 +156,8 @@ def cmd_devices(args: argparse.Namespace) -> int:
 
     stack = sound.detect()
     print(f"\nSound server: {stack.label}")
+    native_ok, native_why = sound.native_ready(stack.pactl)
+    print(f"Audio path:   {'native (no snd-aloop)' if native_ok else 'snd-aloop'} - {native_why}")
     if stack.has_server and stack.pactl:
         sources = sound.list_sources(stack.pactl, with_descriptions=True)
         if sources:
@@ -155,7 +166,13 @@ def cmd_devices(args: argparse.Namespace) -> int:
                 print(f"  {source.name:<44} {source.label}")
         else:
             print("  (the server reports no sources)")
-        if any(source.name == sound.SOURCE_NAME for source in sources):
+        names = {source.name for source in sources}
+        if sound.NATIVE_SINK in names or sound.monitor_source() in names:
+            print(
+                f"  -> native mic ready: the client's audio lands in '{sound.NATIVE_SINK}', "
+                f"'{sound.monitor_source()}' is the microphone"
+            )
+        elif sound.SOURCE_NAME in names:
             print(f"  -> {sound.SOURCE_NAME} exists: the virtual mic is ready to use")
         else:
             print("  -> no virtual mic yet: python3 -m womic_gui --virtual-mic")
@@ -167,8 +184,44 @@ def cmd_devices(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _use_native(args: argparse.Namespace) -> bool:
+    """--native / --no-native, defaulting to the native path when it can work."""
+    if getattr(args, "no_native", False):
+        return False
+    if getattr(args, "native", False):
+        return True
+    ok, _why = sound.native_ready()
+    return ok
+
+
+def _setup_native_mic(stack: sound.Stack, args: argparse.Namespace) -> int:
+    """Create the null sink the client's redirected audio lands in."""
+    try:
+        if sound.sink_exists(sound.NATIVE_SINK, stack.pactl):
+            print(f"'{sound.NATIVE_SINK}' already exists; nothing to do.")
+        else:
+            module_id, command = sound.create_native_sink(pactl=stack.pactl)
+            print(f"$ {command}")
+            print(f"virtual mic created: module {module_id}, sink '{sound.NATIVE_SINK}'")
+        if not args.no_default:
+            print(sound.set_default_source(sound.monitor_source(), stack.pactl))
+        env = sound.native_env(stack_kind=stack.kind)
+    except RuntimeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_PROBLEM
+
+    print(f"ready: '{sound.monitor_source()}' is the microphone - pick it in your "
+          "application.")
+    print("the client must run with this environment (--connect adds it for you):")
+    for key in ("LD_PRELOAD", "ALSA_CONFIG_PATH", "WOMIC_ALSA_REDIRECT", "ALSA_PLUGIN_DIR"):
+        if key in env:
+            print(f"  export {key}={env[key]}")
+    print("remove it with: python3 -m womic_gui --remove-virtual-mic")
+    return EXIT_OK
+
+
 def cmd_virtual_mic(args: argparse.Namespace) -> int:
-    """Bridge the ALSA loopback into PipeWire/PulseAudio as a normal source."""
+    """Create the microphone: a native sink, or a bridge from the loopback card."""
     stack = sound.detect()
     if not stack.has_server:
         print(f"{stack.label}", file=sys.stderr)
@@ -185,6 +238,8 @@ def cmd_virtual_mic(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_PROBLEM
+    if _use_native(args):
+        return _setup_native_mic(stack, args)
 
     device = args.device or config.Settings.load().audio_device or audio.DOC_DEVICE
     existing = sound.find_source(sound.SOURCE_NAME, stack.pactl)
@@ -224,9 +279,14 @@ def cmd_remove_virtual_mic(args: argparse.Namespace) -> int:
     if not stack.pactl:
         print("error: pactl is not installed", file=sys.stderr)
         return EXIT_PROBLEM
-    module = sound.find_module_for_source(sound.SOURCE_NAME, stack.pactl)
+    module = sound.find_module_for_sink(sound.NATIVE_SINK, stack.pactl)
     if module is None:
-        print(f"nothing to remove: no module-alsa-source for {sound.SOURCE_NAME} is loaded.")
+        module = sound.find_module_for_source(sound.SOURCE_NAME, stack.pactl)
+    if module is None:
+        print(
+            f"nothing to remove: neither a '{sound.NATIVE_SINK}' sink nor a "
+            f"module-alsa-source for {sound.SOURCE_NAME} is loaded."
+        )
         return EXIT_OK
     try:
         print(sound.unload_module(module.index, stack.pactl))
@@ -259,6 +319,34 @@ def cmd_connect(args: argparse.Namespace) -> int:
     if version:
         print(f"client: {binary} ({version})", flush=True)
 
+    extra_env: dict[str, str] | None = None
+    if _use_native(args):
+        stack = sound.detect()
+        ok, why = sound.native_ready(stack.pactl)
+        if not ok:
+            print(
+                f"warning: the native path is unavailable ({why}); relying on snd-aloop",
+                file=sys.stderr, flush=True,
+            )
+        else:
+            try:
+                if not sound.sink_exists(sound.NATIVE_SINK, stack.pactl):
+                    module_id, command = sound.create_native_sink(pactl=stack.pactl)
+                    print(f"$ {command}", flush=True)
+                extra_env = sound.native_env(stack_kind=stack.kind)
+            except RuntimeError as exc:
+                print(
+                    f"warning: the native path failed ({exc}); relying on snd-aloop",
+                    file=sys.stderr, flush=True,
+                )
+                extra_env = None
+            else:
+                print(
+                    f"native path: client audio -> '{sound.NATIVE_SINK}', "
+                    f"microphone = '{sound.monitor_source()}'",
+                    flush=True,
+                )
+
     def on_output(line: str) -> None:
         print(f"[client] {line}", flush=True)
         diagnosis = client.diagnose(line)
@@ -273,6 +361,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
         extract_and_run=args.extract_and_run,
         service_port=args.service_port,
         media_port=args.media_port,
+        extra_env=extra_env,
     )
     for note in instance.preflight():
         print(f"warning: {note}", file=sys.stderr)

@@ -286,3 +286,199 @@ class SourceLookupTests(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class NativePathTests(unittest.TestCase):
+    """The native path: no snd-aloop, audio redirected into the sound server."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        env = mock.patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.root / "cache")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    # -- plugin discovery ---------------------------------------------------
+    def _plugin_tree(self, *names):
+        directory = self.root / "plugins"
+        directory.mkdir(exist_ok=True)
+        for name in names:
+            (directory / name).write_bytes(b"")
+        return directory
+
+    def test_pipewire_server_prefers_the_native_plugin(self):
+        directory = self._plugin_tree(
+            "libasound_module_pcm_pipewire.so", "libasound_module_pcm_pulse.so"
+        )
+        with mock.patch.dict(os.environ, {"ALSA_PLUGIN_DIR": str(directory)}):
+            kind, path = sound.find_alsa_plugin(sound.PIPEWIRE)
+        self.assertEqual(kind, "pipewire")
+        self.assertEqual(path.name, "libasound_module_pcm_pipewire.so")
+
+    def test_pulseaudio_server_never_uses_the_pipewire_plugin(self):
+        # A PipeWire ALSA plugin cannot reach a PulseAudio daemon, so offering it
+        # would turn a working setup into a broken one.
+        directory = self._plugin_tree("libasound_module_pcm_pipewire.so")
+        with mock.patch.dict(os.environ, {"ALSA_PLUGIN_DIR": str(directory)}):
+            self.assertIsNone(sound.find_alsa_plugin(sound.PULSEAUDIO))
+
+    def test_pulse_plugin_serves_a_pipewire_server(self):
+        directory = self._plugin_tree("libasound_module_pcm_pulse.so")
+        with mock.patch.dict(os.environ, {"ALSA_PLUGIN_DIR": str(directory)}):
+            kind, _path = sound.find_alsa_plugin(sound.PIPEWIRE)
+        self.assertEqual(kind, "pulse")
+
+    # -- generated config ---------------------------------------------------
+    def test_pulse_config_names_the_sink_as_a_device(self):
+        text = sound.write_redirect_config("pulse").read_text()
+        self.assertIn("type pulse", text)
+        self.assertIn('device "womic_gui"', text)
+        self.assertIn("</usr/share/alsa/alsa.conf>", text)
+        self.assertIn(f"pcm.{sound.REDIRECT_PCM}", text)
+
+    def test_pipewire_config_uses_playback_node(self):
+        # Measured on pipewire 1.4.2: "node.target" is rejected with
+        # "Unknown field node", playback_node is accepted and becomes
+        # target.object on the stream.
+        text = sound.write_redirect_config("pipewire").read_text()
+        self.assertIn("type pipewire", text)
+        self.assertIn('playback_node "womic_gui"', text)
+        self.assertNotIn("node.target", text)
+
+    # -- environment --------------------------------------------------------
+    def test_native_env_sets_the_redirect_variables(self):
+        directory = self._plugin_tree("libasound_module_pcm_pulse.so")
+        with mock.patch.dict(os.environ, {"ALSA_PLUGIN_DIR": str(directory)}), \
+                mock.patch.object(sound, "build_shim",
+                                  return_value=self.root / "shim.so"):
+            env = sound.native_env()
+        self.assertEqual(env["WOMIC_ALSA_REDIRECT"], sound.REDIRECT_PCM)
+        self.assertTrue(env["LD_PRELOAD"].endswith("shim.so"))
+        self.assertEqual(env["ALSA_PLUGIN_DIR"], str(directory))
+        self.assertTrue(Path(env["ALSA_CONFIG_PATH"]).is_file())
+
+    def test_standard_plugin_directory_is_recognised(self):
+        self.assertTrue(
+            sound._STANDARD_PLUGIN_DIRS.match("/usr/lib/x86_64-linux-gnu/alsa-lib")
+        )
+        self.assertTrue(sound._STANDARD_PLUGIN_DIRS.match("/usr/lib64/alsa-lib"))
+        self.assertFalse(
+            sound._STANDARD_PLUGIN_DIRS.match("/opt/weird/usr/lib/alsa-lib")
+        )
+
+    def test_missing_plugin_is_a_clear_error(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, pactl="pactl")
+        with mock.patch.object(sound, "detect", return_value=stack), \
+                mock.patch.object(sound, "plugin_dirs", return_value=[]):
+            with self.assertRaises(RuntimeError) as ctx:
+                sound.native_env()
+        self.assertIn("pipewire-alsa", str(ctx.exception))
+
+    # -- shim build ---------------------------------------------------------
+    def test_build_shim_refuses_without_a_compiler(self):
+        with mock.patch.object(sound, "compiler", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                sound.build_shim()
+        self.assertIn("no C compiler", str(ctx.exception))
+
+    def test_build_shim_compiles_with_the_version_script(self):
+        seen = {}
+
+        def fake_run(argv, **_kwargs):
+            seen["argv"] = argv
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"\x7fELF")
+            return 0, ""
+
+        with mock.patch.object(sound, "run", side_effect=fake_run):
+            target = sound.build_shim(compiler_path="cc")
+        self.assertTrue(target.is_file())
+        self.assertIn("-shared", seen["argv"])
+        self.assertIn("--version-script", " ".join(seen["argv"]))
+
+    def test_a_built_shim_is_reused(self):
+        calls = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(argv)
+            Path(argv[argv.index("-o") + 1]).write_bytes(b"\x7fELF")
+            return 0, ""
+
+        with mock.patch.object(sound, "run", side_effect=fake_run):
+            first = sound.build_shim(compiler_path="cc")
+            second = sound.build_shim(compiler_path="cc")
+        self.assertEqual(first, second)
+        self.assertEqual(len(calls), 1)
+
+    # -- the null sink ------------------------------------------------------
+    def test_create_sink_asks_for_48k_mono_with_a_description(self):
+        pactl = write_script(self.root, "pactl", "print('12')\n")
+        module_id, command = sound.create_native_sink(pactl=str(pactl))
+        self.assertEqual(module_id, 12)
+        self.assertIn("module-null-sink", command)
+        self.assertIn("sink_name=womic_gui", command)
+        self.assertIn("rate=48000", command)
+        self.assertIn("channels=1", command)
+        # pactl splits module arguments on spaces: no space may appear inside one
+        self.assertNotIn(" (", command)
+
+    def test_create_sink_failure_is_reported(self):
+        pactl = write_script(
+            self.root, "pactl", "import sys\nprint('Failure: boom')\nsys.exit(1)\n"
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            sound.create_native_sink(pactl=str(pactl))
+        self.assertIn("boom", str(ctx.exception))
+
+    def test_sink_exists_parses_pactl(self):
+        present = write_script(
+            self.root, "pactl",
+            "print('1\\talsa_output.x\\tmodule-null-sink.c\\ts16le 2ch 48000Hz\\tIDLE')\n"
+            "print('2\\twomic_gui\\tmodule-null-sink.c\\ts16le 1ch 48000Hz\\tRUNNING')\n",
+        )
+        self.assertTrue(sound.sink_exists(pactl=str(present)))
+        absent = write_script(self.root, "pactl2", "print('1\\tother\\tx\\ty\\tIDLE')\n")
+        self.assertFalse(sound.sink_exists(pactl=str(absent)))
+
+    def test_monitor_source_name(self):
+        self.assertEqual(sound.monitor_source(), "womic_gui.monitor")
+        self.assertEqual(sound.monitor_source("foo"), "foo.monitor")
+
+    def test_find_module_for_sink(self):
+        pactl = write_script(
+            self.root, "pactl",
+            "print('5\\tmodule-null-sink\\tsink_name=x rate=48000')\n"
+            "print('6\\tmodule-null-sink\\tsink_name=womic_gui rate=48000 channels=1')\n",
+        )
+        module = sound.find_module_for_sink(pactl=str(pactl))
+        self.assertIsNotNone(module)
+        self.assertEqual(module.index, "6")
+
+    # -- readiness ----------------------------------------------------------
+    def test_ready_explains_a_missing_server(self):
+        stack = sound.Stack(kind=sound.ALSA_ONLY, pactl=None)
+        with mock.patch.object(sound, "detect", return_value=stack):
+            ok, why = sound.native_ready()
+        self.assertFalse(ok)
+        self.assertIn("nothing to carry the audio", why)
+
+    def test_ready_explains_a_missing_plugin(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, pactl="pactl")
+        with mock.patch.object(sound, "detect", return_value=stack), \
+                mock.patch.object(sound, "find_alsa_plugin", return_value=None):
+            ok, why = sound.native_ready()
+        self.assertFalse(ok)
+        self.assertIn("pipewire-alsa", why)
+
+    def test_ready_reports_the_plugin_in_use(self):
+        stack = sound.Stack(kind=sound.PIPEWIRE, version="1.4.2", pactl="pactl")
+        plugin = (
+            "pipewire",
+            Path("/usr/lib/x86_64-linux-gnu/alsa-lib/libasound_module_pcm_pipewire.so"),
+        )
+        with mock.patch.object(sound, "detect", return_value=stack), \
+                mock.patch.object(sound, "find_alsa_plugin", return_value=plugin), \
+                mock.patch.object(sound, "compiler", return_value="/usr/bin/cc"):
+            ok, why = sound.native_ready()
+        self.assertTrue(ok)
+        self.assertIn("via pipewire", why)

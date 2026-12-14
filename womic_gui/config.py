@@ -47,6 +47,7 @@ class Settings:
     extract_and_run: bool = False
     set_default_source: bool = True
     use_virtual_source: bool = True
+    use_native: bool = True
     geometry: str = ""
     recent_hosts: list[str] = field(default_factory=list)
 

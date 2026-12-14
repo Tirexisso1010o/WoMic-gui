@@ -21,10 +21,14 @@ what keeps ``audio`` -> ``sound`` and ``discovery`` -> ``sound`` acyclic).
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
+
+from . import APP_ID
 
 PIPEWIRE = "pipewire"
 PULSEAUDIO = "pulseaudio"
@@ -384,3 +388,280 @@ def alsa_device_for_source(pactl: str | None = None) -> str | None:
     if module:
         return module.option("device") or None
     return None
+
+
+# ====================================================================== native
+# Mode without the snd-aloop kernel module.
+#
+# The closed client opens "hw:CARD=Loopback,..." and refuses to run when that
+# fails, and alsa-lib cannot redirect the name through configuration (the
+# arguments become config fields that every PCM plugin rejects with "Unknown
+# field card" - verified).  What does work is interposing snd_pcm_open() with a
+# tiny LD_PRELOAD shim and pointing the redirected name at PipeWire's or
+# PulseAudio's ALSA plugin, feeding a null sink whose monitor is the microphone:
+#
+#   client -> [shim] -> womic_gui_redirect -> pipewire/pulse plugin
+#          -> null sink "womic_gui" -> "womic_gui.monitor" = virtual microphone
+
+#: The null sink; its monitor is what applications use as the microphone.
+NATIVE_SINK = SOURCE_NAME
+#: ALSA PCM alias the shim redirects the client's loopback names to.
+REDIRECT_PCM = "womic_gui_redirect"
+SINK_RATE = 48000
+SINK_CHANNELS = 1
+
+_PLUGIN_FILES = (
+    ("pipewire", "libasound_module_pcm_pipewire.so"),
+    ("pulse", "libasound_module_pcm_pulse.so"),
+)
+_STANDARD_PLUGIN_DIRS = re.compile(r"^/usr/lib(64|/[\w-]+)?/alsa-lib$")
+
+
+def cache_dir() -> Path:
+    """Where the built shim and the generated ALSA config live."""
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return Path(base) / APP_ID
+
+
+def plugin_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    override = os.environ.get("ALSA_PLUGIN_DIR")
+    if override:
+        dirs.append(Path(override))
+    for base in (
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib/arm-linux-gnueabihf",
+        "/usr/lib/i386-linux-gnu",
+        "/usr/lib64",
+        "/usr/lib",
+    ):
+        dirs.append(Path(base) / "alsa-lib")
+    return dirs
+
+
+def find_alsa_plugin(stack_kind: str | None = None) -> tuple[str, Path] | None:
+    """The ALSA plugin that can reach the running server: (kind, path) or None.
+
+    ``pipewire-alsa`` ships libasound_module_pcm_pipewire.so, ``libasound2-plugins``
+    (PulseAudio) ships the pulse one.  A PipeWire server accepts both the native
+    plugin and the pulse one (pipewire-pulse answers that); a PulseAudio server
+    only understands the pulse plugin, so the native one is never offered there.
+    """
+    if stack_kind is None:
+        stack_kind = detect().kind
+    wanted = _PLUGIN_FILES
+    if stack_kind == PULSEAUDIO:
+        wanted = tuple(entry for entry in _PLUGIN_FILES if entry[0] == "pulse")
+    for kind, filename in wanted:
+        for directory in plugin_dirs():
+            candidate = directory / filename
+            if candidate.is_file():
+                return kind, candidate
+    return None
+
+
+def shim_source() -> Path:
+    return Path(__file__).resolve().parent / "alsa_redirect.c"
+
+
+def shim_map() -> Path:
+    return Path(__file__).resolve().parent / "alsa_redirect.map"
+
+
+def shim_path() -> Path:
+    return cache_dir() / "libwomic_redirect.so"
+
+
+def compiler() -> str | None:
+    for name in ("cc", "gcc", "clang", "tcc"):
+        found = find_tool(name)
+        if found:
+            return found
+    return None
+
+
+def build_shim(force: bool = False, compiler_path: str | None = None) -> Path:
+    """Compile the LD_PRELOAD redirect shim once, then reuse it.
+
+    Raises :class:`RuntimeError` with a fixable message when no compiler exists.
+    """
+    target = shim_path()
+    source, mapfile = shim_source(), shim_map()
+    if not source.is_file() or not mapfile.is_file():
+        raise RuntimeError(
+            f"redirection sources are missing ({source.name}/{mapfile.name}) - "
+            "the package data was not installed"
+        )
+    newest = max(source.stat().st_mtime, mapfile.stat().st_mtime)
+    if not force and target.is_file() and target.stat().st_mtime >= newest:
+        return target
+
+    cc = compiler_path or compiler()
+    if cc is None:
+        raise RuntimeError(
+            "no C compiler is available to build the ALSA redirection shim "
+            "(needed to run without snd-aloop). Install gcc/clang, or load "
+            "snd-aloop instead."
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    argv = [
+        cc, "-shared", "-fPIC", "-O2", "-o", str(target), str(source),
+        "-ldl", f"-Wl,--version-script={mapfile}",
+    ]
+    code, out = run(argv, timeout=180)
+    if code != 0 or not target.is_file():
+        raise RuntimeError(f"{Path(cc).name} failed: {(out or 'no output').strip()[:400]}")
+    return target
+
+
+def write_redirect_config(
+    plugin: str,
+    sink: str = NATIVE_SINK,
+    path: str | os.PathLike | None = None,
+) -> Path:
+    """Write the ALSA config that names our redirect PCM (for the client's env)."""
+    target = Path(path) if path else cache_dir() / "alsa.conf"
+    if plugin == "pipewire":
+        # pipewire-alsa names the target node with playback_node/capture_node
+        # (it rejects "node.target": measured on 1.4.2).
+        destination = f'playback_node "{sink}"'
+    else:
+        destination = f'device "{sink}"'
+    content = (
+        "# Generated by WoMic-gui: the client's loopback names are redirected\n"
+        "# here by libwomic_redirect.so, so PipeWire/PulseAudio can carry the audio.\n"
+        "</usr/share/alsa/alsa.conf>\n"
+        f"pcm.{REDIRECT_PCM} {{\n"
+        "    type plug\n"
+        "    slave.pcm {\n"
+        f"        type {plugin}\n"
+        f"        {destination}\n"
+        "    }\n"
+        "}\n"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def native_ready(pactl: str | None = None) -> tuple[bool, str]:
+    """Can the client run without snd-aloop? Returns ``(ok, reason)``."""
+    stack = detect(pactl)
+    if not stack.has_server:
+        return False, (
+            "no PipeWire/PulseAudio server is running, so there is nothing to "
+            "carry the audio without snd-aloop"
+        )
+    plugin = find_alsa_plugin(stack.kind)
+    if plugin is None:
+        return False, (
+            "no ALSA plugin for PipeWire/PulseAudio - install pipewire-alsa "
+            "(PipeWire) or libasound2-plugins (PulseAudio)"
+        )
+    if not shim_path().is_file() and compiler() is None:
+        return False, (
+            "the redirection shim is not built and no C compiler is installed "
+            "(install gcc, or load snd-aloop instead)"
+        )
+    return True, f"{stack.label} via {plugin[0]}"
+
+
+def native_env(
+    sink: str = NATIVE_SINK,
+    plugin: tuple[str, Path] | None = None,
+    stack_kind: str | None = None,
+) -> dict[str, str]:
+    """Environment that makes the client write into the sound server.
+
+    Raises RuntimeError when the pieces cannot be prepared.
+    """
+    found = plugin or find_alsa_plugin(stack_kind)
+    if found is None:
+        raise RuntimeError(
+            "no ALSA plugin for PipeWire/PulseAudio found - install pipewire-alsa "
+            "or libasound2-plugins"
+        )
+    kind, plugin_path = found
+    env = {
+        "LD_PRELOAD": str(build_shim()),
+        "ALSA_CONFIG_PATH": str(write_redirect_config(kind, sink)),
+        "WOMIC_ALSA_REDIRECT": REDIRECT_PCM,
+    }
+    directory = str(plugin_path.parent)
+    if not _STANDARD_PLUGIN_DIRS.match(directory):
+        env["ALSA_PLUGIN_DIR"] = directory
+    return env
+
+
+def sink_exists(sink: str = NATIVE_SINK, pactl: str | None = None) -> bool:
+    pactl_path = pactl or find_tool("pactl")
+    if not pactl_path:
+        return False
+    code, out = run([pactl_path, "list", "short", "sinks"])
+    if code != 0:
+        return False
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) > 1 and parts[1] == sink:
+            return True
+    return False
+
+
+def create_native_sink(
+    sink: str = NATIVE_SINK,
+    *,
+    description: str = SOURCE_DESCRIPTION,
+    rate: int = SINK_RATE,
+    channels: int = SINK_CHANNELS,
+    pactl: str | None = None,
+) -> tuple[int, str]:
+    """Create the null sink the client's audio lands in; returns (module, cmd)."""
+    pactl_path = pactl or find_tool("pactl")
+    if not pactl_path:
+        raise RuntimeError("pactl is not installed")
+    argv = [
+        pactl_path, "load-module", "module-null-sink",
+        f"sink_name={sink}",
+        f"rate={int(rate)}",
+        f"channels={int(channels)}",
+        f"sink_properties=device.description={description}",
+    ]
+    code, out = run(argv, timeout=20.0)
+    if code != 0:
+        raise RuntimeError(f"pactl load-module module-null-sink failed ({code}): {out}")
+    match = re.match(r"^\s*(\d+)\s*$", out)
+    if not match:
+        raise RuntimeError(f"unexpected pactl output: {out!r}")
+    import shlex
+
+    return int(match.group(1)), " ".join(shlex.quote(part) for part in argv)
+
+
+def find_module_for_sink(sink: str = NATIVE_SINK, pactl: str | None = None) -> Module | None:
+    pactl_path = pactl or find_tool("pactl")
+    if not pactl_path:
+        return None
+    code, out = run([pactl_path, "list", "short", "modules"])
+    if code != 0:
+        return None
+    for module in parse_short_modules(out):
+        if module.name != "module-null-sink":
+            continue
+        if module.option("sink_name") == sink:
+            return module
+    return None
+
+
+def monitor_source(sink: str = NATIVE_SINK) -> str:
+    """The source name that mirrors what is played into *sink*."""
+    return f"{sink}.monitor"
+
+
+def native_source(sink: str = NATIVE_SINK, pactl: str | None = None) -> Source | None:
+    """The monitor of the null sink - the microphone applications will pick."""
+    if not sink_exists(sink, pactl):
+        return None
+    return find_source(monitor_source(sink), pactl)

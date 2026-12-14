@@ -115,6 +115,8 @@ class WoMicGui:
         self._seen_hints: set[str] = set()
         self.stack: sound.Stack | None = None
         self.virtual_source: sound.Source | None = None
+        self.mode = "loopback"
+        self.mode_note = ""
         self._source_state = ""
 
         root.title(f"{APP_NAME} {__version__} - WO Mic for Linux")
@@ -153,6 +155,7 @@ class WoMicGui:
         self.var_server = tk.StringVar(value="detecting...")
         self.var_set_default = tk.BooleanVar(value=s.set_default_source)
         self.var_use_source = tk.BooleanVar(value=s.use_virtual_source)
+        self.var_native = tk.BooleanVar(value=s.use_native)
 
     # ------------------------------------------------------------------- menu
     def _build_menu(self) -> None:
@@ -395,19 +398,28 @@ class WoMicGui:
             server_row, text="make it the default input", variable=self.var_set_default
         ).pack(side="right", padx=(0, 10))
 
-        ttk.Label(frame, text="ALSA device:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.chk_native = ttk.Checkbutton(
+            frame,
+            text="Feed PipeWire/PulseAudio directly - no snd-aloop kernel module",
+            variable=self.var_native,
+            command=self.on_native_toggle,
+        )
+        self.chk_native.grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
+        self.lbl_device = ttk.Label(frame, text="ALSA device:")
+        self.lbl_device.grid(row=2, column=0, sticky="w", pady=(8, 0))
         self.combo_device = ttk.Combobox(
             frame, textvariable=self.var_device, values=audio.device_choices([])
         )
-        self.combo_device.grid(row=1, column=1, sticky="ew", padx=(6, 12), pady=(8, 0))
+        self.combo_device.grid(row=2, column=1, sticky="ew", padx=(6, 12), pady=(8, 0))
 
-        ttk.Label(frame, text="Seconds:").grid(row=1, column=2, sticky="w", pady=(8, 0))
+        ttk.Label(frame, text="Seconds:").grid(row=2, column=2, sticky="w", pady=(8, 0))
         ttk.Spinbox(frame, from_=1, to=60, textvariable=self.var_seconds, width=5).grid(
-            row=1, column=3, sticky="w", padx=(6, 12), pady=(8, 0)
+            row=2, column=3, sticky="w", padx=(6, 12), pady=(8, 0)
         )
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=1, column=4, sticky="e", pady=(8, 0))
+        buttons.grid(row=2, column=4, sticky="e", pady=(8, 0))
         self.btn_record = ttk.Button(buttons, text="Record test", command=self.record_test)
         self.btn_record.pack(side="left")
         self.btn_play = ttk.Button(
@@ -422,30 +434,68 @@ class WoMicGui:
             frame,
             text="Record from the virtual source (what applications actually hear)",
             variable=self.var_use_source,
-        ).grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        ).grid(row=3, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
         ttk.Label(
             frame, textvariable=self.var_level, font="TkFixedFont", justify="left",
             wraplength=980,
-        ).grid(row=3, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        ).grid(row=4, column=0, columnspan=5, sticky="w", pady=(8, 0))
 
     # ------------------------------------------------------- sound-server glue
+    def on_native_toggle(self) -> None:
+        """Switch between the native (PipeWire/PulseAudio) and snd-aloop paths."""
+        self.settings.use_native = self.var_native.get()
+        try:
+            self.settings.save()
+        except OSError as exc:  # pragma: no cover - disk trouble
+            self.log(f"could not save settings: {exc}", "warn")
+        if self.var_native.get():
+            self.log("native audio path enabled: the client is fed straight into "
+                     "PipeWire/PulseAudio, no kernel module", "muted")
+        else:
+            self.log("native audio path disabled: the snd-aloop card is used", "muted")
+        self._refresh_sound()
+
     def _refresh_sound(self, stack: sound.Stack | None = None) -> None:
-        """Update the sound-server row and whether our virtual mic exists."""
+        """Update the sound-server row, the audio mode and whether a mic exists."""
         self.stack = stack or sound.detect()
-        self.var_server.set(self.stack.label)
-        can_bridge = self.stack.has_server and bool(self.stack.pactl)
-        self.btn_create_mic.configure(state="normal" if can_bridge else "disabled")
+        native_ok, native_why = sound.native_ready(self.stack.pactl)
+        self.mode_note = native_why
+        self.mode = "native" if (native_ok and self.var_native.get()) else "loopback"
+
+        if self.mode == "native":
+            self.var_server.set(f"{self.stack.label} - native path, no snd-aloop")
+        elif not self.stack.has_server:
+            self.var_server.set(self.stack.label)
+        elif native_ok:
+            self.var_server.set(f"{self.stack.label} - snd-aloop path")
+        else:
+            self.var_server.set(f"{self.stack.label} - snd-aloop path ({native_why})")
+
+        # The native switch is only meaningful when the native path can work.
+        self.chk_native.configure(state="normal" if native_ok else "disabled")
+        native = self.mode == "native"
+        self.combo_device.configure(state="disabled" if native else "normal")
+        if native:
+            self.lbl_device.configure(text="ALSA device:", foreground="#a0aec0")
+        else:
+            self.lbl_device.configure(text="ALSA device:", foreground="")
+
+        can_audio = self.stack.has_server and bool(self.stack.pactl)
+        self.btn_create_mic.configure(state="normal" if can_audio else "disabled")
 
         source = None
-        if can_bridge:
+        if can_audio:
             try:
-                source = sound.find_source(sound.SOURCE_NAME, self.stack.pactl)
+                if native:
+                    source = sound.native_source(sound.NATIVE_SINK, self.stack.pactl)
+                else:
+                    source = sound.find_source(sound.SOURCE_NAME, self.stack.pactl)
             except Exception:  # noqa: BLE001 - a vanished server must not crash the UI
                 source = None
         self.virtual_source = source
 
-        state = "present" if source else "absent"
+        state = f"{self.mode}:{'present' if source else 'absent'}"
         if state != self._source_state:
             if source:
                 self.log(
@@ -457,7 +507,13 @@ class WoMicGui:
                 self.var_use_source.set(True)
             else:
                 self.btn_remove_mic.configure(state="disabled")
-                if self.stack.kind == sound.ALSA_ONLY:
+                if native:
+                    self.log(
+                        f"no '{sound.NATIVE_SINK}' sink yet - Connect creates it "
+                        "automatically (or click Create virtual mic).",
+                        "muted",
+                    )
+                elif self.stack.kind == sound.ALSA_ONLY:
                     self.log(
                         "No PipeWire/PulseAudio server: applications use the ALSA "
                         "loopback device directly, no bridge needed.",
@@ -468,6 +524,58 @@ class WoMicGui:
             self.btn_remove_mic.configure(state="disabled")
 
     def create_virtual_mic(self) -> None:
+        """Create the microphone: a native sink, or a bridge from the loopback card."""
+        if self.mode == "native":
+            self._create_native_mic()
+        else:
+            self._create_loopback_mic()
+
+    def _create_native_mic(self) -> None:
+        """Create the null sink the client's redirected audio lands in."""
+        if not (self.stack and self.stack.has_server and self.stack.pactl):
+            messagebox.showinfo(
+                APP_NAME,
+                "No PipeWire/PulseAudio server is running, so there is nothing to "
+                "carry the audio.",
+            )
+            return
+        pactl = self.stack.pactl
+        if sound.sink_exists(sound.NATIVE_SINK, pactl):
+            self.log(
+                f"the '{sound.NATIVE_SINK}' sink already exists - nothing to do.", "muted"
+            )
+            self._refresh_sound()
+            return
+        set_default = self.var_set_default.get()
+        self._set_busy("mic", True, self.btn_create_mic, "Creating...")
+
+        def work() -> tuple[int, str, str | None]:
+            module_id, command = sound.create_native_sink(pactl=pactl)
+            note = None
+            if set_default:
+                try:
+                    note = sound.set_default_source(sound.monitor_source(), pactl)
+                except RuntimeError as exc:
+                    note = f"could not set the default input: {exc}"
+            return module_id, command, note
+
+        def done(result: tuple[int, str, str | None]) -> None:
+            module_id, command, note = result
+            self._set_busy("mic", False, self.btn_create_mic, restore="Create virtual mic")
+            self.log(f"$ {command}", "muted")
+            self.log(
+                f"virtual mic ready (module {module_id}): '{sound.monitor_source()}' "
+                f"carries whatever the client plays into the '{sound.NATIVE_SINK}' sink - "
+                "pick it as the microphone in every application.",
+                "good",
+            )
+            if note:
+                self.log(note, "muted")
+            self._refresh_sound()
+
+        self._worker(work, done=done)
+
+    def _create_loopback_mic(self) -> None:
         """Bridge the ALSA loopback into PipeWire/PulseAudio as a real source."""
         device = self.var_device.get().strip()
         if not device:
@@ -513,13 +621,21 @@ class WoMicGui:
         if not (self.stack and self.stack.pactl):
             return
         pactl = self.stack.pactl
+        native = self.mode == "native"
 
         def work() -> str:
-            module = sound.find_module_for_source(sound.SOURCE_NAME, pactl)
-            if module is None:
-                raise client.ClientError(
-                    "no module-alsa-source for womic_gui is loaded any more"
-                )
+            if native:
+                module = sound.find_module_for_sink(sound.NATIVE_SINK, pactl)
+                if module is None:
+                    raise client.ClientError(
+                        f"no module-null-sink for {sound.NATIVE_SINK} is loaded any more"
+                    )
+            else:
+                module = sound.find_module_for_source(sound.SOURCE_NAME, pactl)
+                if module is None:
+                    raise client.ClientError(
+                        "no module-alsa-source for womic_gui is loaded any more"
+                    )
             return sound.unload_module(module.index, pactl)
 
         def done(note: str) -> None:
@@ -686,7 +802,15 @@ class WoMicGui:
         client_path = self.var_client.get() or None
 
         def probe():
-            return discovery.system_report(client_path=client_path), sound.detect()
+            report = discovery.system_report(client_path=client_path)
+            stack = sound.detect()
+            # Compiling the redirection shim takes a moment, so do it here in the
+            # worker - Connect then finds it cached and never stalls the UI.
+            try:
+                sound.build_shim()
+            except RuntimeError:
+                pass
+            return report, stack
 
         self._worker(probe, done=self._on_report)
 
@@ -709,9 +833,6 @@ class WoMicGui:
         self.combo_device.configure(values=choices)
         if not current:
             self.var_device.set(choices[0])
-        self.btn_module.configure(
-            state="disabled" if discovery.loopback_loaded() else "normal"
-        )
         for check in report.checks:
             if check.level == discovery.LEVEL_FAIL:
                 self.log(f"{check.name}: {check.detail}", "error")
@@ -725,6 +846,12 @@ class WoMicGui:
             "good" if report.ok else "warn",
         )
         self._refresh_sound(stack)
+        # The module button only means something on the snd-aloop path.
+        self.btn_module.configure(
+            state="disabled"
+            if (discovery.loopback_loaded() or self.mode == "native")
+            else "normal"
+        )
 
     def _render_checks(self, report: discovery.SystemReport) -> None:
         for widget in self._check_rows:
@@ -904,6 +1031,17 @@ class WoMicGui:
 
         self.set_status("Connecting", STATUS_CONNECTING)
         self._set_busy("connect", True, self.btn_connect, "Connecting...")
+        try:
+            extra_env = self._prepare_audio_path()
+        except client.ClientError as exc:
+            self.log(f"native audio path failed: {exc}", "error")
+            self.log(
+                "Untick 'Feed PipeWire/PulseAudio directly' to use the snd-aloop card "
+                "instead.", "muted",
+            )
+            self.set_status("Error", STATUS_ERROR)
+            self._set_busy("connect", False, self.btn_connect, restore="Connect")
+            return
         self._worker(
             client.WoMicClient,
             binary,
@@ -914,8 +1052,36 @@ class WoMicGui:
             extract_and_run=self.var_extract.get(),
             service_port=service_port,
             media_port=media_port,
+            extra_env=extra_env,
             done=self._start_instance,
         )
+
+    def _prepare_audio_path(self) -> dict[str, str] | None:
+        """Native mode: make sure the sink exists and return the client's environment.
+
+        Returns ``None`` on the snd-aloop path, and raises
+        :class:`client.ClientError` when the native path cannot be prepared.
+        """
+        if self.mode != "native" or self.stack is None:
+            return None
+        pactl = self.stack.pactl
+        try:
+            if not sound.sink_exists(sound.NATIVE_SINK, pactl):
+                module_id, command = sound.create_native_sink(pactl=pactl)
+                self.log(f"$ {command}", "muted")
+                self.log(
+                    f"created the '{sound.NATIVE_SINK}' sink (module {module_id})", "good"
+                )
+            extra_env = sound.native_env(stack_kind=self.stack.kind)
+        except RuntimeError as exc:
+            raise client.ClientError(str(exc)) from exc
+        self.log(
+            f"native path: the client's loopback device is redirected into "
+            f"'{sound.NATIVE_SINK}' - applications record from "
+            f"'{sound.monitor_source()}'.",
+            "muted",
+        )
+        return extra_env
 
     def _on_client_line(self, line: str) -> None:
         """Reader-thread callback: hand the line to the main thread."""
@@ -980,7 +1146,7 @@ class WoMicGui:
             return
         minutes, seconds = divmod(int(self.instance.uptime), 60)
         stamp = f"{minutes:02d}:{seconds:02d}"
-        if discovery.loopback_loaded():
+        if discovery.loopback_loaded() or self.mode == "native":
             self.set_status(f"Connected {stamp}", STATUS_CONNECTED)
         else:
             # Connected but nothing can capture the audio yet - say so here
@@ -1004,8 +1170,15 @@ class WoMicGui:
 
     # ------------------------------------------------------------ audio panel
     def record_test(self) -> None:
+        if self.mode == "native" and self.virtual_source is None:
+            self.log(
+                f"There is no '{sound.NATIVE_SINK}' sink yet - Connect creates it, or "
+                "click 'Create virtual mic'. Nothing would be recorded.",
+                "warn",
+            )
+            return
         device = self.var_device.get().strip()
-        if not device:
+        if not device and self.mode != "native":
             messagebox.showerror(APP_NAME, "Pick an ALSA device first.")
             return
         try:
@@ -1152,6 +1325,7 @@ class WoMicGui:
         self.settings.extract_and_run = self.var_extract.get()
         self.settings.set_default_source = self.var_set_default.get()
         self.settings.use_virtual_source = self.var_use_source.get()
+        self.settings.use_native = self.var_native.get()
         self.settings.audio_device = self.var_device.get()
         self.settings.client_path = self.var_client.get()
         for var, field, label in (

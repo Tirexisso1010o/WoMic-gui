@@ -93,7 +93,7 @@ class VirtualMicTests(unittest.TestCase):
                               "WoMic-gui")
         with mock.patch.object(cli.sound, "detect", return_value=stack), \
                 mock.patch.object(cli.sound, "find_source", return_value=source):
-            code, out, _err = run_cli(["--virtual-mic"])
+            code, out, _err = run_cli(["--virtual-mic", "--no-native"])
         self.assertEqual(code, cli.EXIT_OK)
         self.assertIn("already exists", out)
 
@@ -106,7 +106,8 @@ class VirtualMicTests(unittest.TestCase):
                 mock.patch.object(cli.sound, "load_virtual_mic",
                                   return_value=(42, "pactl load-module module-alsa-source device=hw:1,0")), \
                 mock.patch.object(cli.sound, "set_default_source", return_value="womic_gui is now the default input"):
-            code, out, err = run_cli(["--virtual-mic", "--device", "hw:CARD=Loopback,DEV=1,SUBDEV=0"])
+            code, out, err = run_cli(["--virtual-mic", "--no-native",
+                                      "--device", "hw:CARD=Loopback,DEV=1,SUBDEV=0"])
         self.assertEqual(code, cli.EXIT_OK, err)
         self.assertIn("virtual mic created", out)
         self.assertIn("module 42", out)
@@ -119,7 +120,7 @@ class VirtualMicTests(unittest.TestCase):
                 mock.patch.object(cli.sound, "find_source", return_value=None), \
                 mock.patch.object(cli.sound, "load_virtual_mic",
                                   side_effect=RuntimeError("Module initialization failed")):
-            code, _out, err = run_cli(["--virtual-mic"])
+            code, _out, err = run_cli(["--virtual-mic", "--no-native"])
         self.assertEqual(code, cli.EXIT_PROBLEM)
         self.assertIn("Module initialization failed", err)
 
@@ -127,6 +128,7 @@ class VirtualMicTests(unittest.TestCase):
         stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl="/usr/bin/pactl")
         module = sound.Module("7", "module-alsa-source", "source_name=womic_gui")
         with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_module_for_sink", return_value=None), \
                 mock.patch.object(cli.sound, "find_module_for_source", return_value=module), \
                 mock.patch.object(cli.sound, "unload_module", return_value="unloaded module 7"):
             code, out, _err = run_cli(["--remove-virtual-mic"])
@@ -136,10 +138,58 @@ class VirtualMicTests(unittest.TestCase):
     def test_remove_without_a_module(self):
         stack = sound.Stack(kind=sound.PIPEWIRE, version="1.6.9", pactl="/usr/bin/pactl")
         with mock.patch.object(cli.sound, "detect", return_value=stack), \
+                mock.patch.object(cli.sound, "find_module_for_sink", return_value=None), \
                 mock.patch.object(cli.sound, "find_module_for_source", return_value=None):
             code, out, _err = run_cli(["--remove-virtual-mic"])
         self.assertEqual(code, cli.EXIT_OK)
         self.assertIn("nothing to remove", out)
+
+
+class NativeMicTests(unittest.TestCase):
+    """--virtual-mic on the native path: a sink, not a module-alsa-source."""
+
+    STACK = sound.Stack(kind=sound.PIPEWIRE, version="1.4.2", pactl="/usr/bin/pactl")
+    ENV = {
+        "LD_PRELOAD": "/home/u/.cache/womic-gui/libwomic_redirect.so",
+        "ALSA_CONFIG_PATH": "/home/u/.cache/womic-gui/alsa.conf",
+        "WOMIC_ALSA_REDIRECT": "womic_gui_redirect",
+    }
+
+    def test_creates_the_sink_and_prints_the_environment(self):
+        with mock.patch.object(cli.sound, "detect", return_value=self.STACK), \
+                mock.patch.object(cli.sound, "sink_exists", return_value=False), \
+                mock.patch.object(cli.sound, "create_native_sink",
+                                  return_value=(9, "pactl load-module module-null-sink sink_name=womic_gui")), \
+                mock.patch.object(cli.sound, "set_default_source",
+                                  return_value="womic_gui.monitor is now the default input"), \
+                mock.patch.object(cli.sound, "native_env", return_value=self.ENV):
+            code, out, err = run_cli(["--virtual-mic", "--native"])
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertIn("module 9", out)
+        self.assertIn("womic_gui.monitor", out)
+        self.assertIn("WOMIC_ALSA_REDIRECT=womic_gui_redirect", out)
+        self.assertIn("LD_PRELOAD=", out)
+
+    def test_existing_sink_is_a_no_op(self):
+        with mock.patch.object(cli.sound, "detect", return_value=self.STACK), \
+                mock.patch.object(cli.sound, "sink_exists", return_value=True), \
+                mock.patch.object(cli.sound, "create_native_sink") as created, \
+                mock.patch.object(cli.sound, "set_default_source", return_value="ok"), \
+                mock.patch.object(cli.sound, "native_env", return_value=self.ENV):
+            code, out, _err = run_cli(["--virtual-mic", "--native"])
+        self.assertEqual(code, cli.EXIT_OK)
+        self.assertIn("already exists", out)
+        created.assert_not_called()
+
+    def test_missing_plugin_is_reported(self):
+        with mock.patch.object(cli.sound, "detect", return_value=self.STACK), \
+                mock.patch.object(cli.sound, "sink_exists", return_value=True), \
+                mock.patch.object(cli.sound, "set_default_source", return_value="ok"), \
+                mock.patch.object(cli.sound, "native_env",
+                                  side_effect=RuntimeError("install pipewire-alsa")):
+            code, _out, err = run_cli(["--virtual-mic", "--native"])
+        self.assertEqual(code, cli.EXIT_PROBLEM)
+        self.assertIn("pipewire-alsa", err)
 
 
 class ConnectModeTests(unittest.TestCase):

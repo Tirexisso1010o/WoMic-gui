@@ -427,6 +427,11 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
             )
 
     # 2. ALSA plumbing.
+    # The sound server also decides whether snd-aloop is needed at all, so it is
+    # detected before the ALSA section.
+    stack = sound.detect()
+    native_ok, native_why = sound.native_ready(stack.pactl)
+
     if not alsa_available():
         report.add(
             Check(
@@ -445,8 +450,8 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
                 Check(
                     "snd-aloop module",
                     True,
-                    "loaded"
-                    + (f", card {card['index']} ({card['id']})" if card else ""),
+                    ("loaded" + (f", card {card['index']} ({card['id']})" if card else ""))
+                    + (" - not needed, the native audio path is used" if native_ok else ""),
                 )
             )
             if not card:
@@ -459,21 +464,40 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
                         LEVEL_FAIL,
                     )
                 )
+        elif native_ok:
+            report.add(
+                Check(
+                    "snd-aloop module",
+                    True,
+                    "not loaded - not needed (native audio path)",
+                    f"Client audio is redirected into the '{sound.NATIVE_SINK}' "
+                    f"sink (no kernel module, no root), and "
+                    f"'{sound.monitor_source()}' is the microphone.",
+                    LEVEL_OK,
+                )
+            )
         else:
             report.add(
                 Check(
                     "snd-aloop module",
                     False,
                     "not loaded" if module_here else "not loaded (and not installed)",
-                    f"The client refuses to start without it ('Please first load ALSA "
-                    f"snd-aloop.'). Click 'Load snd-aloop', or run: sudo modprobe "
-                    f"{LOOPBACK_MODULE}"
-                    if module_here
-                    else f"No {LOOPBACK_MODULE}.ko* for kernel {platform.release()}: "
-                    "install your distro's modules-extra package, then run: "
-                    f"sudo modprobe {LOOPBACK_MODULE}",
+                    (
+                        f"The client refuses to start without it ('Please first load ALSA "
+                        f"snd-aloop.'). Click 'Load snd-aloop', or run: sudo modprobe "
+                        f"{LOOPBACK_MODULE}"
+                        if module_here
+                        else f"No {LOOPBACK_MODULE}.ko* for kernel {platform.release()}: "
+                        "install your distro's modules-extra package, then run: "
+                        f"sudo modprobe {LOOPBACK_MODULE}"
+                    )
+                    + f" The native path is unavailable too: {native_why}.",
                     LEVEL_FAIL,
                 )
+            )
+        if native_ok:
+            report.add(
+                Check("Native audio path", True, f"{native_why} - no kernel module needed")
             )
         user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
         control = Path("/dev/snd/controlC0")
@@ -491,7 +515,7 @@ def system_report(client_path: str | os.PathLike | None = None) -> SystemReport:
 
     # 3. The sound server the desktop actually uses (PipeWire / PulseAudio),
     #    which is what decides whether the loopback needs bridging.
-    stack = sound.detect()
+    #    (Detected above: the snd-aloop check depends on it.)
     if stack.has_server:
         report.add(Check("Audio server", True, stack.label))
     else:

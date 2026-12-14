@@ -1,0 +1,6 @@
+ALSA_0.9 {
+    global:
+        snd_pcm_open;
+    local:
+        *;
+};
