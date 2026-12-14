@@ -120,16 +120,27 @@ class WoMicGui:
         self._source_state = ""
 
         root.title(f"{APP_NAME} {__version__} - WO Mic for Linux")
-        root.minsize(940, 620)
+        root.minsize(940, 680)
         if self.settings.geometry:
             root.geometry(self.settings.geometry)
         else:
-            root.geometry("1040x700")
+            root.geometry("1040x780")
 
         self._build_vars()
         self._build_menu()
         self._build_layout()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if self.settings.geometry:
+            root.geometry(self.settings.geometry)
+        else:
+            # Size to the content instead of guessing: a fixed default clipped
+            # the audio panel as soon as a row was added to it.
+            root.update_idletasks()
+            # Tk's requested height ignores the level label growing a line later,
+            # so leave a margin: a window that is slightly too tall is harmless,
+            # one that clips the meter is not.
+            height = max(720, min(root.winfo_reqheight() + 40, 1040))
+            root.geometry(f"{max(1040, root.winfo_reqwidth())}x{height}")
 
         self.log(f"{APP_NAME} {__version__} - WO Mic for Linux", "muted")
         self.log("Tip: start the WO Mic app on the phone, pick Wi-Fi or Bluetooth, "
@@ -375,7 +386,7 @@ class WoMicGui:
 
     def _build_audio(self, parent: tk.Widget) -> None:
         frame = ttk.LabelFrame(parent, text="3. Virtual microphone test", padding=10)
-        frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 0))
+        frame.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(8, 10))
         frame.columnconfigure(1, weight=1)
 
         server_row = ttk.Frame(frame)
