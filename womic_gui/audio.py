@@ -274,6 +274,24 @@ def record_test(
     return True, message, rms
 
 
+def write_wav(
+    path: str | os.PathLike,
+    data: bytes,
+    *,
+    rate: int,
+    channels: int = 1,
+    sample_width: int = 2,
+) -> None:
+    """Wrap raw little-endian PCM in a RIFF/WAVE container."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(sample_width)
+        handle.setframerate(rate)
+        handle.writeframes(data)
+
+
 def _record_from_source(
     out_path: str | os.PathLike,
     source: str,
@@ -290,19 +308,22 @@ def _record_from_source(
             f"from '{source}'.",
             0.0,
         )
-    out_path = Path(out_path).with_suffix(".raw")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_path)
+    # parec writes raw PCM to stdout; capture that, then wrap it in a WAV so the
+    # result can be played back like any other recording.
+    raw_path = out_path.with_suffix(".raw")
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
     argv = sound.parec_command(source, rate=rate, parec=parec)
     stderr = b""
     try:
-        with open(out_path, "wb") as sink:
+        with open(raw_path, "wb") as sink:
             proc = subprocess.Popen(argv, stdout=sink, stderr=subprocess.PIPE)
             try:
                 # Connecting and negotiating the stream can take a moment; time
                 # the recording from the first sample, not from process start.
                 startup_deadline = time.monotonic() + STREAM_START_TIMEOUT
                 while time.monotonic() < startup_deadline:
-                    if out_path.stat().st_size > 0 or proc.poll() is not None:
+                    if raw_path.stat().st_size > 0 or proc.poll() is not None:
                         break
                     time.sleep(0.05)
                 if proc.poll() is None:
@@ -322,10 +343,11 @@ def _record_from_source(
     if proc.returncode not in (0, -15) and err_text:
         return False, f"parec exited {proc.returncode}: {err_text}", 0.0
     try:
-        data = out_path.read_bytes()
+        data = raw_path.read_bytes()
     except OSError as exc:
-        return False, f"could not read {out_path.name}: {exc}", 0.0
+        return False, f"could not read {raw_path.name}: {exc}", 0.0
     if not data:
+        raw_path.unlink(missing_ok=True)
         return (
             False,
             f"'{source}' produced no audio - is the source connected and unmuted?",
@@ -337,4 +359,10 @@ def _record_from_source(
         f"(RMS {rms:.4f} / {dbfs(rms):.1f} dBFS, peak {peak:.2f}, "
         f"{len(data) // (2 * rate):.0f}s)"
     )
+    try:
+        write_wav(out_path, data, rate=rate)
+    except (OSError, wave.Error) as exc:
+        return True, f"{message} (could not write {out_path.name}: {exc})", rms
+    finally:
+        raw_path.unlink(missing_ok=True)
     return True, message, rms

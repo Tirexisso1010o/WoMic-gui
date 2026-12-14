@@ -205,7 +205,14 @@ except KeyboardInterrupt:
         self.assertIn("womic_gui", message)
         self.assertIn("dBFS", message)
         self.assertAlmostEqual(rms, 10000 / 32768, places=3)
-        self.assertTrue(list(self.root.glob("*.raw")), "parec should write a raw file")
+        # The caller asks for a WAV and must get a playable one: the raw capture
+        # is an implementation detail that must not be left behind.
+        wav = self.root / "sample.wav"
+        self.assertTrue(wav.is_file(), "the recording should be written as a WAV")
+        self.assertFalse(list(self.root.glob("*.raw")), "no leftover raw capture")
+        measured, peak = audio.wav_rms(wav)
+        self.assertAlmostEqual(measured, rms, places=3)
+        self.assertGreater(peak, 0.0)
 
     def test_missing_parec_is_a_message_not_a_crash(self):
         with mock.patch("womic_gui.sound.find_tool", return_value=None):

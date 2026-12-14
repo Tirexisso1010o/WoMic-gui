@@ -1081,6 +1081,9 @@ class WoMicGui:
             f"'{sound.monitor_source()}'.",
             "muted",
         )
+        # The sink may have just been created: pick up its monitor source now so
+        # 'Record test' can use it immediately.
+        self._refresh_sound()
         return extra_env
 
     def _on_client_line(self, line: str) -> None:

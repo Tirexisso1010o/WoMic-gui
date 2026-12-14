@@ -327,7 +327,7 @@ class WoMicClient:
             notes.append(f"{self.binary.name} is not an ELF/AppImage payload")
         elif not discovery.ensure_executable(self.binary):
             notes.append(f"{self.binary} is not executable - run: chmod +x {self.binary}")
-        if not discovery.loopback_loaded():
+        if not discovery.loopback_loaded() and "WOMIC_ALSA_REDIRECT" not in self.extra_env:
             notes.append(
                 "snd-aloop is not loaded, and the client exits immediately with "
                 "'Please first load ALSA snd-aloop.' - load the module first."
